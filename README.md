@@ -20,9 +20,17 @@ purge-my-mac
 
 ![purge-my-mac in action](./purgue-my-mac.gif)
 
-It starts with a **read-only report** of where your disk went, in plain language:
+It starts with a **read-only report** of where your disk went, in plain language. Nothing needs to be configured: it measures your whole home folder, follows the heaviest folders down to what actually takes the space, and explains what each one is.
 
 ```
+📊  Where your space goes · home folder 261 GB
+    111.0 GB  ~/Developer · 14 repo copies inside, 8 with no pending work
+       55.0 GB  dopost-monorepo/.claude/worktrees · repo copies made by coding agents
+     78.0 GB  ~/Library · app data, caches and containers
+       30.0 GB  Containers/com.docker.docker · Docker's virtual disk
+     48.0 GB  ~/RAWRAUL/PROJECTS/SALESCALING · 6 repo copies inside, 4 with no pending work
+    159.0 GB  outside your home folder · apps, system, Spotlight index · --deep breaks it down
+
 🟢  Safe to delete · 14.2 GB          caches that rebuild themselves
 🟡  Worth reviewing · 38.0 GB         repo copies with no pending work, idle node_modules, Spotlight
 🔴  Yours · never deleted             uncommitted work, files over 1 GB, Docker volumes
@@ -38,12 +46,14 @@ purge-my-mac --deep           # also measure the Spotlight index and system fold
 purge-my-mac clean            # remove caches, then ask before each repo copy or project folder
 purge-my-mac clean --deep     # also offer to rebuild an oversized Spotlight index
 purge-my-mac clean --dry-run  # preview the cleanup without deleting or asking anything
-purge-my-mac --path ~/Work    # look for projects in another folder too (repeatable)
+purge-my-mac --path /Volumes/Drive  # also search a folder outside your home (repeatable)
 purge-my-mac --days 60        # call a project idle after 60 days instead of 30
 purge-my-mac --help           # show all options
 ```
 
-Projects are looked up in `~/Developer`, `~/Projects`, `~/Sites`, `~/Code`, `~/dev`, `~/src`, `~/repos`, `~/work` and similar folders. To always include others, list them one per line in `~/.config/purge-my-mac/paths`.
+Git repos and worktrees are found anywhere in your home folder, whatever the folders are called. App data, tool stores and media libraries (`~/Library`, `~/.npm`, `~/.cache`, Photos…) are skipped while looking for projects, but still counted in the map. To include folders outside your home, such as an external drive, use `--path` or list them one per line in `~/.config/purge-my-mac/paths`.
+
+The first run reads every file in your home folder once, which can take a few minutes on a full disk. If macOS asks whether Terminal may access Desktop, Documents or Downloads, allow it, or give Terminal Full Disk Access once in System Settings → Privacy & Security.
 
 ## What the report checks
 
@@ -54,7 +64,8 @@ Projects are looked up in `~/Developer`, `~/Projects`, `~/Sites`, `~/Code`, `~/d
 | Worktrees with uncommitted work | Shown as yours | Never removed; only their `node_modules` and builds are offered |
 | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache` | Project has no commits and no file changes in the last 30 days | Asks per project, deletes only those folders |
 | Spotlight index (`--deep`) | Larger than 10 GB (normally a few GB) | Asks, then runs `sudo mdutil -E` to rebuild it. Your files are not touched |
-| Files over 1 GB in projects, Downloads, Desktop, Documents and Movies | Shown as yours | Never deleted |
+| Files over 1 GB anywhere in your home folder (outside app data) | Shown as yours | Never deleted |
+| Big known folders: Docker's disk, iOS simulators, device support files, iPhone backups, AI models, browser profiles… | Named in the map | Never deleted; the map says what is safe to remove and how |
 | Docker volumes, Trash, Time Machine local snapshots | Shown for context | Never deleted |
 
 When asked about several items you can answer `a` to accept the rest of the group or `q` to skip it. Close editors, dev servers and agents that use those folders first.

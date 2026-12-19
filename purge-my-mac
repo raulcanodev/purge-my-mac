@@ -9,7 +9,7 @@
 set -u
 set -o pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 COMMAND=""
 DRY_RUN=false
 DEEP=false
@@ -40,15 +40,15 @@ Usage:
 
 Options:
       --deep        Also measure the Spotlight index and system folders (asks for your password)
-  -p, --path DIR    Also look for projects in DIR (repeatable)
+  -p, --path DIR    Also search DIR, e.g. an external drive (repeatable)
       --days N      Treat projects untouched for N days as idle (default: ${STALE_DAYS})
   -n, --dry-run     With clean: show what would happen without deleting anything
       --no-color    Disable colors and animations
   -h, --help        Show this help
   -v, --version     Show the version
 
-Project folders are looked up in ~/Developer, ~/Projects, ~/Sites, ~/Code and similar.
-Add your own, one per line, in ${config_shown}
+Your whole home folder is searched; nothing needs to be configured.
+Folders outside it (external drives) can be listed, one per line, in ${config_shown}
 EOF
 }
 
@@ -105,6 +105,7 @@ if $COLOR; then
 else
   RESET="" BOLD="" DIM="" CYAN="" GREEN="" YELLOW="" RED=""
 fi
+TAB=$'\t'
 INTERACTIVE=false
 [[ -t 1 ]] && $COLOR && INTERACTIVE=true
 
@@ -116,6 +117,7 @@ FAILED_STEPS=()
 
 # Always leave the terminal usable after an interruption.
 finish() {
+  [[ -z "${DU_PID:-}" ]] || kill "$DU_PID" 2>/dev/null
   if $CURSOR_HIDDEN; then printf '\033[?25h'; fi
   if $INTERACTIVE; then printf '\r\033[2K'; fi
   [[ -z "$WORK_DIR" ]] || rm -rf "$WORK_DIR"
@@ -193,13 +195,19 @@ CODEX_CACHE_PATHS=("$CODEX_TEMP_DIR" "$CODEX_CACHE_DIR")
 # Folders that hold rebuildable dependencies or build output inside a project.
 ARTIFACT_NAMES=(node_modules .next .turbo .nuxt .svelte-kit .parcel-cache)
 
-DEFAULT_ROOTS=(
-  "$HOME/Developer" "$HOME/Projects" "$HOME/projects" "$HOME/Sites"
-  "$HOME/Code" "$HOME/code" "$HOME/dev" "$HOME/src" "$HOME/repos"
-  "$HOME/work" "$HOME/workspace" "$HOME/git" "$HOME/GitHub"
-  "$HOME/conductor" "$HOME/.claude-worktrees"
+# Never walked when looking for projects: app data, tool stores and media
+# libraries hold no repos and would only make the search slow. The home
+# folder measurement still counts them.
+PRUNE_NAMES=(
+  Library .Trash Applications '*.app' '*.photoslibrary' '*.musiclibrary'
+  .npm .pnpm-store .yarn .cache .cargo .rustup .gradle .m2 .nvm .bun .deno
+  .local .vscode .cursor .docker .orbstack .colima .ollama .lmstudio .android
+  .venv venv Pods DerivedData
 )
-LARGE_FILE_DIRS=("$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents" "$HOME/Movies")
+
+# How deep the home folder measurement goes (~/a/b/c/d).
+HOME_DEPTH=4
+HOME_TIMEOUT=900
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -232,6 +240,11 @@ progress() {
 progress_done() {
   $INTERACTIVE && printf '\r\033[2K'
   return 0
+}
+
+# plural 3 "repo copy" "repo copies" → "3 repo copies"
+plural() {
+  if [[ "$1" -eq 1 ]]; then printf '1 %s' "$2"; else printf '%s %s' "$1" "$3"; fi
 }
 
 short_path() {
@@ -372,8 +385,11 @@ add_root() {
   SCAN_ROOTS+=("$dir")
 }
 
+# The whole home folder is searched; --path and the config file only add
+# folders outside it, such as external drives.
 resolve_roots() {
   local dir
+  add_root "$HOME"
   for dir in ${EXTRA_PATHS[@]+"${EXTRA_PATHS[@]}"}; do
     if [[ ! -d "${dir/#\~/$HOME}" ]]; then
       printf '  %s!%s Folder not found: %s\n' "$YELLOW" "$RESET" "$dir"
@@ -386,7 +402,6 @@ resolve_roots() {
       add_root "$dir"
     done <"$CONFIG_PATHS_FILE"
   fi
-  for dir in "${DEFAULT_ROOTS[@]}"; do add_root "$dir"; done
 }
 
 # Green: regenerable caches that `clean` removes without asking.
@@ -467,24 +482,38 @@ LARGE_KB=()
 
 find_candidates() {
   local root
-  local name_test=()
+  local name_test=() prune_test=()
   local name
 
   for name in "${ARTIFACT_NAMES[@]}"; do
     [[ ${#name_test[@]} -gt 0 ]] && name_test+=(-o)
     name_test+=(-name "$name")
   done
+  for name in "${PRUNE_NAMES[@]}"; do
+    [[ ${#prune_test[@]} -gt 0 ]] && prune_test+=(-o)
+    prune_test+=(-name "$name")
+  done
 
   : >"$WORK_DIR/found"
   for root in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"}; do
-    progress "Looking through $(short_path "$root")…"
-    # Print artifact folders and .git entries; never descend into either.
+    progress "Looking for projects in $(short_path "$root")…"
+    # One walk finds artifact folders, .git entries and files over 1 GB.
     find "$root" \
       \( \( "${name_test[@]}" \) -type d -prune -print \) -o \
       \( -name .git -prune -print \) -o \
-      \( \( -name Library -o -name .Trash \) -type d -prune \) \
+      \( \( "${prune_test[@]}" \) -prune \) -o \
+      \( -type f -size +1G -print \) \
       2>/dev/null >>"$WORK_DIR/found"
   done
+}
+
+is_artifact() {
+  local name="${1##*/}" artifact
+  [[ -d "$1" ]] || return 1
+  for artifact in "${ARTIFACT_NAMES[@]}"; do
+    [[ "$name" == "$artifact" ]] && return 0
+  done
+  return 1
 }
 
 worktree_index() {
@@ -540,18 +569,18 @@ add_worktree() {
   elif [[ -z "$dirty" ]]; then
     removable=false; note="git could not read it"
   elif [[ "$dirty" -gt 0 ]]; then
-    removable=false; note="$dirty uncommitted change(s)"
+    removable=false; note="$(plural "$dirty" 'uncommitted change' 'uncommitted changes')"
   elif [[ -z "$branch" && -z "$merged_ref" && "$unpushed" -gt 0 ]]; then
-    removable=false; note="detached with $unpushed commit(s) on no branch"
+    removable=false; note="detached with $(plural "$unpushed" commit commits) on no branch"
   else
     if [[ -n "$merged_ref" ]]; then
       note="already merged"
     elif [[ "$unpushed" -gt 0 ]]; then
-      note="$unpushed unpushed commit(s), kept on branch $branch"
+      note="$(plural "$unpushed" 'unpushed commit' 'unpushed commits'), kept on branch $branch"
     else
       note="everything pushed"
     fi
-    [[ $env_files -gt 0 ]] && note="$note · $env_files local .env file(s) will be lost"
+    [[ $env_files -gt 0 ]] && note="$note · $(plural "$env_files" 'local .env file' 'local .env files') will be lost"
   fi
   [[ -n "$age" ]] && note="$note · last commit $age"
 
@@ -631,7 +660,7 @@ scan_projects() {
 
   # Group every artifact folder under the repo (or folder) that owns it.
   while IFS= read -r entry; do
-    [[ "$entry" == */.git ]] && continue
+    is_artifact "$entry" || continue
     parent="${entry%/*}"
     project=""
     if $use_git; then project=$(git -C "$parent" rev-parse --show-toplevel 2>/dev/null) || project=""; fi
@@ -687,27 +716,229 @@ scan_projects() {
 }
 
 scan_large_files() {
-  local dirs=() dir file kb
-  for dir in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"} "${LARGE_FILE_DIRS[@]}"; do
-    [[ -d "$dir" ]] && dirs+=("$dir")
-  done
-  [[ ${#dirs[@]} -gt 0 ]] || return 0
-
-  progress 'Looking for files over 1 GB…'
-  find "${dirs[@]}" \
-    \( -name node_modules -o -name .git -o -name Library -o -name .Trash -o -name '*.app' \) -prune -o \
-    -type f -size +1G -print 2>/dev/null | sort -u >"$WORK_DIR/large"
+  local entry kb file
 
   : >"$WORK_DIR/large.sized"
-  while IFS= read -r file; do
-    kb=$(du -sk "$file" 2>/dev/null | awk '{ print $1 }')
-    printf '%s\t%s\n' "${kb:-0}" "$file" >>"$WORK_DIR/large.sized"
-  done <"$WORK_DIR/large"
+  while IFS= read -r entry; do
+    [[ "$entry" == */.git || ! -f "$entry" ]] && continue
+    kb=$(du -sk "$entry" 2>/dev/null | awk '{ print $1 }')
+    printf '%s\t%s\n' "${kb:-0}" "$entry" >>"$WORK_DIR/large.sized"
+  done <"$WORK_DIR/found"
 
-  while IFS="$(printf '\t')" read -r kb file; do
+  while IFS="$TAB" read -r kb file; do
     LARGE_KB+=("$kb")
     LARGE_PATHS+=("$file")
-  done < <(sort -t "$(printf '\t')" -k1,1nr "$WORK_DIR/large.sized")
+  done < <(sort -u "$WORK_DIR/large.sized" | sort -t "$TAB" -k1,1nr)
+}
+
+# ---------------------------------------------------------------------------
+# Home folder map: measure everything once, then follow the heaviest folders
+# ---------------------------------------------------------------------------
+
+DU_PID=""
+HOME_KB=""
+HOME_PARTIAL=false
+# Folders smaller than this (1 GB) are not worth a line in the map.
+MIN_HOTSPOT_KB="${PURGE_MY_MAC_MIN_HOTSPOT_KB:-1000000}"
+
+# du runs in the background while the other checks work.
+start_home_measure() {
+  du -k -x -d "$HOME_DEPTH" "$HOME" >"$WORK_DIR/home.du" 2>/dev/null &
+  DU_PID=$!
+}
+
+elapsed_text() {
+  if [[ $1 -ge 60 ]]; then
+    printf '%dm %02ds' $(($1 / 60)) $(($1 % 60))
+  else
+    printf '%ds' "$1"
+  fi
+}
+
+wait_home_measure() {
+  local waited=0
+  [[ -n "$DU_PID" ]] || return 0
+
+  while kill -0 "$DU_PID" 2>/dev/null; do
+    if [[ $waited -ge $HOME_TIMEOUT ]]; then
+      kill "$DU_PID" 2>/dev/null
+      HOME_PARTIAL=true
+      break
+    fi
+    progress "Measuring your home folder, $(elapsed_text "$waited") so far. Every file is read once…"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$DU_PID" 2>/dev/null
+  DU_PID=""
+  HOME_KB=$(awk -F '\t' -v home="$HOME" '$2 == home { print $1 }' "$WORK_DIR/home.du")
+}
+
+# Direct subfolders of a folder from the measurement, largest first.
+children_of() {
+  awk -F '\t' -v prefix="$1/" '
+    index($2, prefix) == 1 && index(substr($2, length(prefix) + 1), "/") == 0 { print $1 "\t" $2 }
+  ' "$WORK_DIR/home.du" | sort -t "$TAB" -k1,1nr
+}
+
+path_depth() {
+  local relative="${1#"$HOME"/}" slashes
+  slashes="${relative//[^\/]/}"
+  printf '%s' $((${#slashes} + 1))
+}
+
+# A short explanation of a well-known folder, or nothing.
+describe_known() {
+  local relative="${1#"$HOME"/}"
+
+  case "$relative" in
+    Library) printf 'app data, caches and containers' ;;
+    Library/Caches) printf 'app caches, rebuilt when needed' ;;
+    Library/Containers/com.docker.docker*|"Library/Group Containers/"*docker*)
+      printf "Docker's virtual disk: images, containers and volumes" ;;
+    Library/Developer) printf 'Xcode and simulators' ;;
+    Library/Developer/CoreSimulator*) printf 'iOS simulators · xcrun simctl delete unavailable' ;;
+    Library/Developer/Xcode/DerivedData) printf 'Xcode build data · clean removes it' ;;
+    "Library/Developer/Xcode/"*DeviceSupport) printf 'debug files for devices you plugged in · safe to delete' ;;
+    Library/Developer/Xcode/Archives) printf 'your archived app builds' ;;
+    "Library/Application Support/MobileSync"*) printf 'iPhone and iPad backups · manage them in Finder' ;;
+    "Library/Mobile Documents") printf 'iCloud Drive files kept on this Mac' ;;
+    Library/Messages) printf 'Messages attachments' ;;
+    "Library/Application Support/Google"|"Library/Application Support/BraveSoftware"|\
+    "Library/Application Support/Arc"|"Library/Application Support/Firefox"|\
+    "Library/Application Support/Microsoft Edge")
+      printf 'browser profile and cache' ;;
+    "Library/Application Support/Code"|"Library/Application Support/Cursor")
+      printf 'editor data, caches and chat history' ;;
+    "Library/Containers/com.utmapp.UTM"|Library/Parallels|Parallels|"VirtualBox VMs")
+      printf 'virtual machines' ;;
+    Library/pnpm|.pnpm-store|.npm|Library/Caches/pnpm|Library/Caches/Yarn)
+      printf 'package manager cache · clean removes it' ;;
+    .ollama) printf 'Ollama AI models' ;;
+    .lmstudio|.cache/huggingface|.cache/lm-studio) printf 'downloaded AI models' ;;
+    .orbstack) printf 'OrbStack: Docker and Linux machines' ;;
+    .colima) printf 'Colima virtual machine' ;;
+    .Trash) printf 'Trash · empty it from Finder' ;;
+    .cache) printf 'tool caches' ;;
+    .cargo|.rustup) printf 'Rust toolchains and packages' ;;
+    .gradle|.m2) printf 'Java build caches' ;;
+    .nvm) printf 'Node.js versions installed with nvm' ;;
+    .codex) printf 'Codex sessions and caches' ;;
+    .claude) printf 'Claude Code data' ;;
+    Pictures/*.photoslibrary) printf 'Photos library' ;;
+    *)
+      case "${1##*/}" in
+        node_modules) printf 'dependencies · reinstall with your package manager' ;;
+        .git) printf 'git history' ;;
+        .next|.turbo|.nuxt|.svelte-kit|.parcel-cache) printf 'build cache' ;;
+        worktrees) [[ "$1" == */.claude/worktrees ]] && printf 'repo copies made by coding agents' ;;
+      esac
+      ;;
+  esac
+  return 0
+}
+
+# Known meaning plus what the project search found inside the folder.
+describe_path() {
+  local path="$1" text i inside=0 clean=0
+
+  text=$(describe_known "$path")
+  for ((i = 0; i < ${#WT_DIR[@]}; i++)); do
+    if [[ "${WT_DIR[$i]}" == "$path" ]]; then
+      text="repo copy (git worktree) · ${WT_NOTE[$i]}"
+      break
+    fi
+    if [[ "${WT_DIR[$i]}" == "$path"/* ]]; then
+      inside=$((inside + 1))
+      ${WT_REMOVABLE[$i]} && clean=$((clean + 1))
+    fi
+  done
+  if [[ $inside -gt 0 ]]; then
+    text="${text:+$text · }$(plural "$inside" "repo copy" "repo copies") inside, $clean with no pending work"
+  fi
+  printf '%s' "$text"
+}
+
+# Unexplained folders, folders with repo copies and big catch-all folders
+# are opened further; explained leaves such as node_modules are not.
+worth_opening() {
+  local relative="${1#"$HOME"/}"
+  [[ -z "$2" || "$2" == *" inside, "* ]] && return 0
+  case "$relative" in
+    Library|Library/Caches|Library/Containers|"Library/Group Containers"|\
+    "Library/Application Support"|Library/Developer|.cache) return 0 ;;
+  esac
+  return 1
+}
+
+# Print the heaviest subfolders of PARENT, following any folder that holds
+# most of its parent so the line points at what actually takes the space.
+render_hotspots() {
+  local parent="$1" parent_kb="$2" level="$3"
+  local limit shown=0 kb path shown_name next_kb next_path text indent
+
+  case "$level" in
+    0) limit=8 ;;
+    1) limit=3 ;;
+    2) limit=2 ;;
+    *) return 0 ;;
+  esac
+  indent=$(printf '%*s' $((level * 3)) '')
+
+  while IFS="$TAB" read -r kb path; do
+    [[ -n "$kb" && $kb -ge $MIN_HOTSPOT_KB ]] || break
+    [[ $level -gt 0 && $((kb * 10)) -lt $parent_kb ]] && break
+    shown=$((shown + 1))
+    [[ $shown -gt $limit ]] && break
+
+    if [[ $level -eq 0 ]]; then shown_name=$(short_path "$path"); else shown_name="${path##*/}"; fi
+    while [[ -z "$(describe_known "$path")" && $(path_depth "$path") -lt $HOME_DEPTH ]] &&
+        ! worktree_index "$path" >/dev/null; do
+      next_kb=""
+      next_path=""
+      IFS="$TAB" read -r next_kb next_path < <(children_of "$path" | head -n 1)
+      [[ -n "${next_kb:-}" && $((next_kb * 10)) -ge $((kb * 7)) && $next_kb -ge $MIN_HOTSPOT_KB ]] || break
+      path="$next_path"
+      kb="$next_kb"
+      shown_name="${shown_name}/${path##*/}"
+    done
+    text=$(describe_path "$path")
+
+    printf '   %s%s%9s%s  %s' "$indent" "$BOLD" "$(human_kb "$kb")" "$RESET" "$shown_name"
+    [[ -n "$text" ]] && printf '%s · %s%s' "$DIM" "$text" "$RESET"
+    printf '\n'
+
+    if [[ $kb -ge $((5 * MIN_HOTSPOT_KB)) ]] && worth_opening "$path" "$text"; then
+      render_hotspots "$path" "$kb" $((level + 1))
+    fi
+  done < <(children_of "$parent")
+}
+
+report_hotspots() {
+  local used_kb outside_kb home_kb="$HOME_KB"
+
+  if [[ -z "$home_kb" ]]; then
+    home_kb=$(children_of "$HOME" | awk -F '\t' '{ sum += $1 } END { print sum + 0 }')
+  fi
+  section '📊' "Where your space goes · home folder $(human_kb "$home_kb")"
+  $HOME_PARTIAL && note "Measuring stopped after $(elapsed_text "$HOME_TIMEOUT"); sizes are partial."
+  if [[ -z "$(children_of "$HOME" | awk -F '\t' -v min="$MIN_HOTSPOT_KB" '$1 >= min { print; exit }')" ]]; then
+    note 'No folder in your home is over 1 GB.'
+  fi
+  render_hotspots "$HOME" "$home_kb" 0
+
+  used_kb=$(df -Pk "$DATA_VOLUME" 2>/dev/null | awk 'NR==2 { print $3 }')
+  outside_kb=$((${used_kb:-0} - home_kb))
+  if [[ $outside_kb -ge $MIN_HOTSPOT_KB ]]; then
+    printf '   %s%9s%s  outside your home folder' "$BOLD" "$(human_kb "$outside_kb")" "$RESET"
+    if [[ -n "$SPOTLIGHT_KB" && "$SPOTLIGHT_KB" -gt $SPOTLIGHT_WARN_KB ]]; then
+      printf '%s · Spotlight index alone is %s%s\n' "$DIM" "$(human_kb "$SPOTLIGHT_KB")" "$RESET"
+    elif [[ "$DEEP_STATE" == "done" ]]; then
+      printf '%s · apps and system, see below%s\n' "$DIM" "$RESET"
+    else
+      printf '%s · apps, system, Spotlight index · --deep breaks it down%s\n' "$DIM" "$RESET"
+    fi
+  fi
 }
 
 # --deep: things only an administrator can measure.
@@ -783,18 +1014,23 @@ disk_summary() {
 }
 
 report() {
-  local i idx shown review_total roots="" root keep_count=0 trash_kb snapshots
+  local i idx shown review_total extra="" root keep_count=0 trash_kb snapshots repos=0 entry
 
   for root in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"}; do
-    roots="${roots:+$roots, }$(short_path "$root")"
+    [[ "$root" == "$HOME" ]] || extra="$extra, $(short_path "$root")"
   done
+  while IFS= read -r entry; do
+    [[ "$entry" == */.git && -d "$entry" ]] && repos=$((repos + 1))
+  done <"$WORK_DIR/found"
 
   printf '  Disk      %s%s%s\n' "$BOLD" "$(disk_summary)" "$RESET"
-  if [[ -n "$roots" ]]; then
-    printf '  Projects  %s\n' "$roots"
-  else
-    printf '  Projects  %snone found — add a folder with --path%s\n' "$YELLOW" "$RESET"
-  fi
+  printf '  Searched  your home folder%s\n' "$extra"
+  printf '  Found     %s · %s · %s over 1 GB\n' \
+    "$(plural "$repos" 'git repo' 'git repos')" \
+    "$(plural "${#WT_DIR[@]}" 'repo copy' 'repo copies')" \
+    "$(plural "${#LARGE_PATHS[@]}" file files)"
+
+  report_hotspots
 
   # Green
   section '🟢' "Safe to delete · $(human_kb "$JUNK_TOTAL_KB")"
@@ -844,7 +1080,7 @@ report() {
   fi
   if [[ $ACTIVE_PROJECTS -gt 0 ]]; then
     printf '\n'
-    note "$ACTIVE_PROJECTS project(s) changed in the last $STALE_DAYS days were left alone."
+    note "$(plural "$ACTIVE_PROJECTS" 'project' 'projects') changed in the last $STALE_DAYS days left alone."
   fi
   if [[ $review_total -eq 0 && $ACTIVE_PROJECTS -eq 0 ]]; then
     note 'Nothing found.'
@@ -897,7 +1133,7 @@ report() {
   if command -v tmutil >/dev/null 2>&1; then
     snapshots=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple' || true)
     if [[ "${snapshots:-0}" -gt 0 ]]; then
-      note "Time Machine keeps $snapshots local snapshot(s). They hold on to deleted files"
+      note "Time Machine keeps $(plural "$snapshots" 'local snapshot' 'local snapshots'). They hold on to deleted files"
       note '  until macOS needs the space. To free it now: tmutil thinlocalsnapshots / 999999999999 4'
     fi
   fi
@@ -929,16 +1165,18 @@ report() {
   printf '\n'
   line
   printf '  Nothing was deleted. Next: %spurge-my-mac clean%s\n' "$BOLD" "$RESET"
-  printf '  %sMissing a projects folder? purge-my-mac --path ~/Folder%s\n\n' "$DIM" "$RESET"
+  printf '  %sProjects on another drive? purge-my-mac --path /Volumes/Drive%s\n\n' "$DIM" "$RESET"
 }
 
 run_scan() {
   printf '\n%s%s purge-my-mac%s  %swhere did my disk go?%s\n' "$BOLD" "$CYAN" "$RESET" "$DIM" "$RESET"
   line
   resolve_roots
+  start_home_measure
   scan_junk
   collect_review_items
   scan_large_files
+  wait_home_measure
   scan_deep
   progress_done
   report
@@ -1517,8 +1755,8 @@ run_clean() {
   if [[ $FAILED_COUNT -eq 0 ]]; then
     printf '%s✓ Cleanup complete%s\n\n' "$GREEN" "$RESET"
   else
-    printf '%s! Cleanup finished with %s warning(s)%s\n\n' \
-      "$YELLOW" "$FAILED_COUNT" "$RESET"
+    printf '%s! Cleanup finished with %s%s\n\n' \
+      "$YELLOW" "$(plural "$FAILED_COUNT" warning warnings)" "$RESET"
   fi
   printf '  Before     %s GB free\n' "$BEFORE"
   printf '  After      %s GB free\n' "$after"
