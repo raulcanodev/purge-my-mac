@@ -1,44 +1,98 @@
 #!/usr/bin/env bash
 
-# purge-my-mac — reclaim space used by development tools on macOS.
+# purge-my-mac — find and reclaim disk space used by development work on macOS.
+#
+#   purge-my-mac           read-only report: what is using space and what is safe to delete
+#   purge-my-mac clean     delete regenerable caches, then ask about everything else one by one
 
+# shellcheck disable=SC2088  # "~" is display text, never expanded
 set -u
 set -o pipefail
 
-VERSION="1.4.0"
+VERSION="2.0.0"
+COMMAND=""
 DRY_RUN=false
+DEEP=false
 COLOR=true
+STALE_DAYS=30
+SIZE_TIMEOUT=30
+DEEP_TIMEOUT=180
+MIN_PROJECT_KB=$((50 * 1024))
+SPOTLIGHT_WARN_KB=$((10 * 1024 * 1024))
+LIST_LIMIT=8
 DATA_VOLUME="/System/Volumes/Data"
+CONFIG_PATHS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/purge-my-mac/paths"
+EXTRA_PATHS=()
 
 # macOS keeps writable user data on its Data volume.
 [[ -d "$DATA_VOLUME" ]] || DATA_VOLUME="/"
 [[ -n "${NO_COLOR:-}" || ! -t 1 ]] && COLOR=false
 
 usage() {
+  local config_shown="$CONFIG_PATHS_FILE"
+  [[ "$config_shown" == "$HOME"/* ]] && config_shown="~/${config_shown#"$HOME"/}"
   cat <<EOF
-purge-my-mac ${VERSION} — clean development caches on macOS
+purge-my-mac ${VERSION} — find and reclaim disk space on a developer Mac
 
 Usage:
-  purge-my-mac [options]
+  purge-my-mac [scan] [options]   Show what uses space (read-only, the default)
+  purge-my-mac clean [options]    Remove caches, then ask before anything else
 
 Options:
-  -n, --dry-run    Preview the cleanup without deleting anything
-      --no-color   Disable colors and animations
-  -h, --help       Show this help
-  -v, --version    Show the version
+      --deep        Also measure the Spotlight index and system folders (asks for your password)
+  -p, --path DIR    Also look for projects in DIR (repeatable)
+      --days N      Treat projects untouched for N days as idle (default: ${STALE_DAYS})
+  -n, --dry-run     With clean: show what would happen without deleting anything
+      --no-color    Disable colors and animations
+  -h, --help        Show this help
+  -v, --version     Show the version
+
+Project folders are looked up in ~/Developer, ~/Projects, ~/Sites, ~/Code and similar.
+Add your own, one per line, in ${config_shown}
 EOF
+}
+
+die_usage() {
+  printf 'Error: %s\n\n' "$1" >&2
+  usage >&2
+  exit 2
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    scan|clean)
+      [[ -z "$COMMAND" ]] || die_usage "only one command can be given"
+      COMMAND="$1"
+      ;;
     -n|--dry-run) DRY_RUN=true ;;
+    --deep) DEEP=true ;;
+    --days)
+      shift
+      [[ "${1:-}" =~ ^[0-9]+$ ]] || die_usage "--days needs a number"
+      STALE_DAYS="$1"
+      ;;
+    --days=*)
+      STALE_DAYS="${1#--days=}"
+      [[ "$STALE_DAYS" =~ ^[0-9]+$ ]] || die_usage "--days needs a number"
+      ;;
+    -p|--path)
+      shift
+      [[ -n "${1:-}" ]] || die_usage "--path needs a folder"
+      EXTRA_PATHS+=("$1")
+      ;;
+    --path=*) EXTRA_PATHS+=("${1#--path=}") ;;
     --no-color) COLOR=false ;;
     -h|--help) usage; exit 0 ;;
     -v|--version) printf '%s\n' "$VERSION"; exit 0 ;;
-    *) printf 'Error: unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) die_usage "unknown option: $1" ;;
   esac
   shift
 done
+
+# Before 2.0 a bare --dry-run previewed the cleanup; keep that meaning.
+if [[ -z "$COMMAND" ]]; then
+  if $DRY_RUN; then COMMAND="clean"; else COMMAND="scan"; fi
+fi
 
 if $COLOR; then
   RESET=$'\033[0m'
@@ -51,7 +105,10 @@ if $COLOR; then
 else
   RESET="" BOLD="" DIM="" CYAN="" GREEN="" YELLOW="" RED=""
 fi
+INTERACTIVE=false
+[[ -t 1 ]] && $COLOR && INTERACTIVE=true
 
+WORK_DIR=""
 TMP_LOG=""
 CURSOR_HIDDEN=false
 FAILED_COUNT=0
@@ -60,47 +117,836 @@ FAILED_STEPS=()
 # Always leave the terminal usable after an interruption.
 finish() {
   if $CURSOR_HIDDEN; then printf '\033[?25h'; fi
-  [[ -z "$TMP_LOG" ]] || rm -f "$TMP_LOG"
+  if $INTERACTIVE; then printf '\r\033[2K'; fi
+  [[ -z "$WORK_DIR" ]] || rm -rf "$WORK_DIR"
 }
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
+# PURGE_MY_MAC_ANY_OS=1 lets the read-only parts run on Linux for development.
+if [[ "$(uname -s)" != "Darwin" && -z "${PURGE_MY_MAC_ANY_OS:-}" ]]; then
   printf '%spurge-my-mac is built for macOS.%s\n' "$RED" "$RESET" >&2
   exit 1
 fi
 
-free_gib() {
-  df -Pk "$DATA_VOLUME" 2>/dev/null | awk 'NR==2 { printf "%.1f", $4/1024/1024 }'
-}
+if ! WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/purge-my-mac.XXXXXX"); then
+  printf 'Error: could not create a temporary folder.\n' >&2
+  exit 1
+fi
 
-reclaimed_gib() {
-  local current
-  current="${1:-$(free_gib)}"
-  awk -v current="$current" -v before="$BEFORE" 'BEGIN {
-    difference=current-before
-    if (difference < 0) difference=0
-    printf "%.1f", difference
-  }'
-}
+# ---------------------------------------------------------------------------
+# Known locations
+# ---------------------------------------------------------------------------
+
+TOOL_CACHE_PATHS=(
+  "$HOME/Library/pnpm/store"
+  "$HOME/Library/Caches/pnpm"
+  "$HOME/Library/Caches/Yarn"
+  "$HOME/Library/Caches/typescript"
+  "$HOME/Library/Caches/Cypress"
+  "$HOME/Library/Caches/ms-playwright"
+  "$HOME/Library/Caches/ms-playwright-go"
+  "$HOME/Library/Caches/electron"
+  "$HOME/Library/Caches/CocoaPods"
+  "$HOME/Library/Caches/pip"
+  "$HOME/Library/Caches/Homebrew"
+)
+NPM_CACHE_PATHS=(
+  "$HOME/.npm/_cacache"
+  "$HOME/.npm/_npx"
+  "$HOME/.npm/_logs"
+)
+XCODE_DERIVED_DATA="$HOME/Library/Developer/Xcode/DerivedData"
+
+CODE_DIR="$HOME/Library/Application Support/Code"
+VSCODE_CACHE_PATHS=(
+  "$CODE_DIR/Cache"
+  "$CODE_DIR/CachedData"
+  "$CODE_DIR/Code Cache"
+  "$CODE_DIR/GPUCache"
+  "$CODE_DIR/DawnGraphiteCache"
+  "$CODE_DIR/DawnWebGPUCache"
+  "$CODE_DIR/Crashpad"
+  "$CODE_DIR/logs"
+  "$CODE_DIR/Service Worker/CacheStorage"
+)
+
+CURSOR_DIR="$HOME/Library/Application Support/Cursor"
+CURSOR_CACHE_PATHS=(
+  "$CURSOR_DIR/Cache"
+  "$CURSOR_DIR/CachedData"
+  "$CURSOR_DIR/Code Cache"
+  "$CURSOR_DIR/GPUCache"
+  "$CURSOR_DIR/DawnGraphiteCache"
+  "$CURSOR_DIR/DawnWebGPUCache"
+  "$CURSOR_DIR/Crashpad"
+  "$CURSOR_DIR/logs"
+  "$CURSOR_DIR/Service Worker/CacheStorage"
+)
+
+CODEX_DATA_DIR="${CODEX_HOME:-$HOME/.codex}"
+CODEX_TEMP_DIR="$CODEX_DATA_DIR/.tmp"
+CODEX_CACHE_DIR="$CODEX_DATA_DIR/cache"
+CODEX_CACHE_PATHS=("$CODEX_TEMP_DIR" "$CODEX_CACHE_DIR")
+
+# Folders that hold rebuildable dependencies or build output inside a project.
+ARTIFACT_NAMES=(node_modules .next .turbo .nuxt .svelte-kit .parcel-cache)
+
+DEFAULT_ROOTS=(
+  "$HOME/Developer" "$HOME/Projects" "$HOME/projects" "$HOME/Sites"
+  "$HOME/Code" "$HOME/code" "$HOME/dev" "$HOME/src" "$HOME/repos"
+  "$HOME/work" "$HOME/workspace" "$HOME/git" "$HOME/GitHub"
+  "$HOME/conductor" "$HOME/.claude-worktrees"
+)
+LARGE_FILE_DIRS=("$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents" "$HOME/Movies")
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
 
 line() {
-  printf '%s\n' "${DIM}────────────────────────────────────────${RESET}"
+  printf '%s\n' "${DIM}────────────────────────────────────────────────────${RESET}"
 }
 
 section() {
   printf '\n%s%s  %s%s\n' "$BOLD" "$1" "$2" "$RESET"
 }
 
+note() {
+  printf '   %s%s%s\n' "$DIM" "$1" "$RESET"
+}
+
 skip_step() {
   printf '  %s○%s %s %s(not installed)%s\n' "$DIM" "$RESET" "$1" "$DIM" "$RESET"
 }
 
-show_log_tail() {
-  [[ -s "$TMP_LOG" ]] || return 0
-  tail -n 4 "$TMP_LOG" | sed 's/^/      /'
+# A single self-replacing status line while slow work runs.
+progress() {
+  $INTERACTIVE || return 0
+  local text="$1"
+  [[ ${#text} -gt 70 ]] && text="…${text: -69}"
+  printf '\r\033[2K  %s%s%s' "$DIM" "$text" "$RESET"
 }
+
+progress_done() {
+  $INTERACTIVE && printf '\r\033[2K'
+  return 0
+}
+
+short_path() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Kilobytes → "1.2 GB" using decimal units, like Finder.
+human_kb() {
+  awk -v kb="${1:-0}" 'BEGIN {
+    b = kb * 1024
+    if (b >= 1e9) printf "%.1f GB", b / 1e9
+    else if (b >= 1e6) printf "%.0f MB", b / 1e6
+    else if (b > 0) printf "<1 MB"
+    else printf "0 MB"
+  }'
+}
+
+free_gb() {
+  df -Pk "$DATA_VOLUME" 2>/dev/null | awk 'NR==2 { printf "%.1f", $4 * 1024 / 1e9 }'
+}
+
+reclaimed_gb() {
+  local current
+  current="${1:-$(free_gb)}"
+  awk -v current="$current" -v before="$BEFORE" 'BEGIN {
+    difference = current - before
+    if (difference < 0) difference = 0
+    printf "%.1f", difference
+  }'
+}
+
+# ---------------------------------------------------------------------------
+# Measuring
+# ---------------------------------------------------------------------------
+
+# Run a command with its output in a file, stopping it after SECONDS.
+# Returns 124 on timeout, otherwise the command's status.
+capture_with_timeout() {
+  local seconds="$1" out="$2" pid elapsed=0 step status=0
+  shift 2
+
+  "$@" >"$out" 2>/dev/null &
+  pid=$!
+  # Poll quickly at first so fast commands do not wait on the loop.
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ $elapsed -ge $((seconds * 1000)) ]]; then
+      kill "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      return 124
+    fi
+    if [[ $elapsed -lt 400 ]]; then step=20; else step=200; fi
+    sleep "0.$(printf '%03d' "$step")"
+    elapsed=$((elapsed + step))
+  done
+  wait "$pid" 2>/dev/null || status=$?
+  return $status
+}
+
+# Print the combined size of existing paths in KB; print nothing on timeout.
+measure_kb() {
+  local seconds="$1" out="$WORK_DIR/du.out" status=0
+  local paths=() path
+  shift
+
+  for path in "$@"; do
+    [[ -e "$path" ]] && paths+=("$path")
+  done
+  if [[ ${#paths[@]} -eq 0 ]]; then
+    printf '0'
+    return 0
+  fi
+
+  capture_with_timeout "$seconds" "$out" du -skc "${paths[@]}" || status=$?
+  [[ $status -eq 124 ]] && return 1
+  awk 'END { print $1 + 0 }' "$out"
+}
+
+measure_kb_sudo() {
+  local seconds="$1" out="$WORK_DIR/du.out" status=0
+  shift
+  capture_with_timeout "$seconds" "$out" sudo -n du -skxc "$@" || status=$?
+  [[ $status -eq 124 ]] && return 1
+  awk 'END { print $1 + 0 }' "$out"
+}
+
+# "3.1GB (60%)" from docker system df → KB.
+docker_size_kb() {
+  awk -v s="$1" 'BEGIN {
+    if (!match(s, /^[0-9.]+/)) { print 0; exit }
+    n = substr(s, 1, RLENGTH); u = substr(s, RLENGTH + 1); m = 1
+    if (u ~ /^[kK]B/) m = 1e3
+    else if (u ~ /^MB/) m = 1e6
+    else if (u ~ /^GB/) m = 1e9
+    else if (u ~ /^TB/) m = 1e12
+    printf "%d", n * m / 1024
+  }'
+}
+
+# macOS ships a git stub that opens an installer dialog; never trigger it.
+have_git() {
+  command -v git >/dev/null 2>&1 || return 1
+  if [[ "$(uname -s)" == "Darwin" && "$(command -v git)" == "/usr/bin/git" ]]; then
+    xcode-select -p >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+have_docker() {
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# Scanning: caches, worktrees, idle projects, large files
+# ---------------------------------------------------------------------------
+
+SCAN_ROOTS=()
+ROOT_IDS=()
+
+add_root() {
+  local dir="$1" id existing
+  case "$dir" in "~") dir="$HOME" ;; "~/"*) dir="$HOME/${dir#\~/}" ;; esac
+  dir="${dir%/}"
+  [[ -d "$dir" ]] || return 0
+
+  # Case-insensitive volumes can list ~/Code and ~/code as the same folder.
+  id=$(ls -di "$dir/." 2>/dev/null | awk '{ print $1 }')
+  for existing in ${ROOT_IDS[@]+"${ROOT_IDS[@]}"}; do
+    [[ "$existing" == "$id" ]] && return 0
+  done
+  for existing in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"}; do
+    [[ "$dir" == "$existing"/* ]] && return 0
+  done
+  ROOT_IDS+=("$id")
+  SCAN_ROOTS+=("$dir")
+}
+
+resolve_roots() {
+  local dir
+  for dir in ${EXTRA_PATHS[@]+"${EXTRA_PATHS[@]}"}; do
+    if [[ ! -d "${dir/#\~/$HOME}" ]]; then
+      printf '  %s!%s Folder not found: %s\n' "$YELLOW" "$RESET" "$dir"
+    fi
+    add_root "$dir"
+  done
+  if [[ -f "$CONFIG_PATHS_FILE" ]]; then
+    while IFS= read -r dir || [[ -n "$dir" ]]; do
+      case "$dir" in ""|"#"*) continue ;; esac
+      add_root "$dir"
+    done <"$CONFIG_PATHS_FILE"
+  fi
+  for dir in "${DEFAULT_ROOTS[@]}"; do add_root "$dir"; done
+}
+
+# Green: regenerable caches that `clean` removes without asking.
+JUNK_LABELS=()
+JUNK_KB=()
+JUNK_TOTAL_KB=0
+DOCKER_VOLUMES_KB=0
+DOCKER_STATE="missing"
+
+add_junk() {
+  local label="$1" kb
+  shift
+  progress "Measuring $label…"
+  kb=$(measure_kb "$SIZE_TIMEOUT" "$@") || kb=""
+  [[ -n "$kb" && "$kb" -gt 0 ]] || return 0
+  JUNK_LABELS+=("$label")
+  JUNK_KB+=("$kb")
+  JUNK_TOTAL_KB=$((JUNK_TOTAL_KB + kb))
+}
+
+scan_junk() {
+  local type reclaimable size kb docker_kb=0
+
+  add_junk 'Package manager caches (npm, pnpm, Yarn, Homebrew, pip…)' \
+    "${TOOL_CACHE_PATHS[@]}" "${NPM_CACHE_PATHS[@]}"
+  add_junk 'Xcode build data (DerivedData)' "$XCODE_DERIVED_DATA"
+  add_junk 'Editor caches (VS Code, Cursor, Codex)' \
+    "${VSCODE_CACHE_PATHS[@]}" "${CURSOR_CACHE_PATHS[@]}" "${CODEX_CACHE_PATHS[@]}"
+
+  if ! command -v docker >/dev/null 2>&1; then
+    DOCKER_STATE="missing"
+    return 0
+  fi
+  progress 'Asking Docker how much it can free…'
+  if ! docker info >/dev/null 2>&1; then
+    DOCKER_STATE="stopped"
+    return 0
+  fi
+  DOCKER_STATE="running"
+  if capture_with_timeout 60 "$WORK_DIR/docker.out" \
+      docker system df --format '{{.Type}}|{{.Reclaimable}}|{{.Size}}'; then
+    while IFS='|' read -r type reclaimable size; do
+      case "$type" in
+        Images|"Build Cache")
+          kb=$(docker_size_kb "$reclaimable")
+          docker_kb=$((docker_kb + kb))
+          ;;
+        "Local Volumes") DOCKER_VOLUMES_KB=$(docker_size_kb "$size") ;;
+      esac
+    done <"$WORK_DIR/docker.out"
+  fi
+  if [[ $docker_kb -gt 0 ]]; then
+    JUNK_LABELS+=('Docker unused images and build cache')
+    JUNK_KB+=("$docker_kb")
+    JUNK_TOTAL_KB=$((JUNK_TOTAL_KB + docker_kb))
+  fi
+}
+
+# Worktrees (extra checkouts of a repo, often left behind by agents).
+WT_DIR=()
+WT_MAIN=()
+WT_KB=()
+WT_REMOVABLE=()
+WT_NOTE=()
+WT_ORDER=()
+WT_REMOVABLE_KB=0
+
+# Projects with rebuildable folders (node_modules, .next, …).
+PJ_DIR=()
+PJ_KB=()
+PJ_NOTE=()
+PJ_ORDER=()
+PJ_TOTAL_KB=0
+ACTIVE_PROJECTS=0
+
+LARGE_PATHS=()
+LARGE_KB=()
+
+find_candidates() {
+  local root
+  local name_test=()
+  local name
+
+  for name in "${ARTIFACT_NAMES[@]}"; do
+    [[ ${#name_test[@]} -gt 0 ]] && name_test+=(-o)
+    name_test+=(-name "$name")
+  done
+
+  : >"$WORK_DIR/found"
+  for root in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"}; do
+    progress "Looking through $(short_path "$root")…"
+    # Print artifact folders and .git entries; never descend into either.
+    find "$root" \
+      \( \( "${name_test[@]}" \) -type d -prune -print \) -o \
+      \( -name .git -prune -print \) -o \
+      \( \( -name Library -o -name .Trash \) -type d -prune \) \
+      2>/dev/null >>"$WORK_DIR/found"
+  done
+}
+
+worktree_index() {
+  local i
+  for ((i = 0; i < ${#WT_DIR[@]}; i++)); do
+    if [[ "${WT_DIR[$i]}" == "$1" ]]; then
+      printf '%s' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Decide whether one worktree can be removed without losing work.
+add_worktree() {
+  local dir="$1" top gitdir common main dirty branch unpushed merged_ref age
+  local env_files=0 file rel kb ref removable=true note=""
+
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 0
+  worktree_index "$top" >/dev/null && return 0
+  gitdir=$(git -C "$top" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  [[ "$gitdir" == */worktrees/* ]] || return 0
+
+  progress "Checking $(short_path "$top")…"
+  common="${gitdir%/worktrees/*}"
+  main="${common%/.git}"
+
+  dirty=$(git -C "$top" status --porcelain 2>/dev/null | wc -l | tr -d ' ') || dirty=""
+  branch=$(git -C "$top" symbolic-ref -q --short HEAD 2>/dev/null) || branch=""
+  unpushed=$(git -C "$top" rev-list --count HEAD --not --remotes 2>/dev/null) || unpushed=0
+  age=$(git -C "$top" log -1 --format=%cr 2>/dev/null) || age=""
+
+  merged_ref=""
+  for ref in refs/remotes/origin/HEAD refs/heads/main refs/heads/master; do
+    if git -C "$top" rev-parse -q --verify "$ref" >/dev/null 2>&1; then
+      git -C "$top" merge-base --is-ancestor HEAD "$ref" 2>/dev/null && merged_ref="$ref"
+      break
+    fi
+  done
+
+  # Ignored .env files are not in git and disappear with the worktree.
+  while IFS= read -r file; do
+    rel="${file#"$top"/}"
+    git -C "$top" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || env_files=$((env_files + 1))
+  done < <(find "$top" -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o \
+    -type f -name '.env*' ! -name '*.example' ! -name '*.sample' ! -name '*.template' \
+    -print 2>/dev/null)
+
+  if [[ ! -d "$common" ]]; then
+    removable=false; note="its main repository is gone"
+  elif [[ -f "$gitdir/locked" ]]; then
+    removable=false; note="locked by git"
+  elif [[ -z "$dirty" ]]; then
+    removable=false; note="git could not read it"
+  elif [[ "$dirty" -gt 0 ]]; then
+    removable=false; note="$dirty uncommitted change(s)"
+  elif [[ -z "$branch" && -z "$merged_ref" && "$unpushed" -gt 0 ]]; then
+    removable=false; note="detached with $unpushed commit(s) on no branch"
+  else
+    if [[ -n "$merged_ref" ]]; then
+      note="already merged"
+    elif [[ "$unpushed" -gt 0 ]]; then
+      note="$unpushed unpushed commit(s), kept on branch $branch"
+    else
+      note="everything pushed"
+    fi
+    [[ $env_files -gt 0 ]] && note="$note · $env_files local .env file(s) will be lost"
+  fi
+  [[ -n "$age" ]] && note="$note · last commit $age"
+
+  progress "Measuring $(short_path "$top")…"
+  kb=$(measure_kb "$SIZE_TIMEOUT" "$top") || kb=""
+
+  WT_DIR+=("$top")
+  WT_MAIN+=("$main")
+  WT_KB+=("$kb")
+  WT_REMOVABLE+=("$removable")
+  WT_NOTE+=("$note")
+  if $removable && [[ -n "$kb" ]]; then WT_REMOVABLE_KB=$((WT_REMOVABLE_KB + kb)); fi
+}
+
+scan_worktrees() {
+  local entry path seen="$WORK_DIR/worktree-paths"
+  : >"$seen"
+
+  # Worktrees found inside the project folders…
+  while IFS= read -r entry; do
+    [[ "$entry" == */.git && -f "$entry" ]] && printf '%s\n' "${entry%/.git}" >>"$seen"
+  done <"$WORK_DIR/found"
+
+  # …plus worktrees anywhere on disk that belong to repos found there.
+  while IFS= read -r entry; do
+    [[ "$entry" == */.git && -d "$entry" ]] || continue
+    git -C "${entry%/.git}" worktree list --porcelain 2>/dev/null |
+      awk 'NR > 1 && /^worktree / { sub(/^worktree /, ""); print }' >>"$seen"
+  done <"$WORK_DIR/found"
+
+  while IFS= read -r path; do
+    [[ -d "$path" ]] && add_worktree "$path"
+  done < <(sort -u "$seen")
+
+  sort_indexes WT_KB WT_ORDER
+}
+
+# Fill ORDER_NAME with the indexes of SIZES_NAME, largest first.
+sort_indexes() {
+  local sizes_name="$1" order_name="$2" i size count
+  # shellcheck disable=SC1087
+  eval "count=\${#$sizes_name[@]}"
+  eval "$order_name=()"
+  [[ $count -gt 0 ]] || return 0
+  while IFS= read -r i; do
+    eval "$order_name+=(\"\$i\")"
+  done < <(
+    for ((i = 0; i < count; i++)); do
+      # shellcheck disable=SC1087
+      eval "size=\${$sizes_name[$i]}"
+      printf '%s\t%s\n' "${size:-0}" "$i"
+    done | sort -t "$(printf '\t')" -k1,1nr | cut -f2
+  )
+}
+
+project_has_recent_commit() {
+  local committed
+  $use_git || return 1
+  committed=$(git -C "$1" log -1 --format=%ct 2>/dev/null) || return 1
+  [[ -n "$committed" ]] || return 1
+  [[ $(( $(date +%s) - committed )) -lt $((STALE_DAYS * 86400)) ]]
+}
+
+project_has_recent_files() {
+  local project="$1" prune=() name
+  for name in "${ARTIFACT_NAMES[@]}" .git; do prune+=(-name "$name" -o); done
+  prune+=(-path "$project/.claude/worktrees")
+  [[ -n "$(find "$project" \( "${prune[@]}" \) -prune -o \
+    -type f -mtime "-$STALE_DAYS" -print -quit 2>/dev/null)" ]]
+}
+
+scan_projects() {
+  local entry parent project index i wt kb names art age reason
+  local projects=() files=()
+  local use_git=false
+  have_git && use_git=true
+
+  # Group every artifact folder under the repo (or folder) that owns it.
+  while IFS= read -r entry; do
+    [[ "$entry" == */.git ]] && continue
+    parent="${entry%/*}"
+    project=""
+    if $use_git; then project=$(git -C "$parent" rev-parse --show-toplevel 2>/dev/null) || project=""; fi
+    [[ -n "$project" ]] || project="$parent"
+
+    index=""
+    for ((i = 0; i < ${#projects[@]}; i++)); do
+      if [[ "${projects[$i]}" == "$project" ]]; then index=$i; break; fi
+    done
+    if [[ -z "$index" ]]; then
+      index=${#projects[@]}
+      projects+=("$project")
+      : >"$WORK_DIR/project.$index"
+    fi
+    printf '%s\n' "$entry" >>"$WORK_DIR/project.$index"
+  done <"$WORK_DIR/found"
+
+  for ((i = 0; i < ${#projects[@]}; i++)); do
+    project="${projects[$i]}"
+    reason=""
+
+    if wt=$(worktree_index "$project"); then
+      # Removing a clean worktree already covers its folders.
+      ${WT_REMOVABLE[$wt]} && continue
+      reason="repo copy with uncommitted work · code stays"
+    else
+      progress "Checking activity in $(short_path "$project")…"
+      if project_has_recent_commit "$project" || project_has_recent_files "$project"; then
+        ACTIVE_PROJECTS=$((ACTIVE_PROJECTS + 1))
+        continue
+      fi
+      age=""
+      $use_git && age=$(git -C "$project" log -1 --format=%cr 2>/dev/null)
+      reason="no changes in ${STALE_DAYS}+ days"
+      [[ -n "$age" ]] && reason="$reason · last commit $age"
+    fi
+
+    files=()
+    while IFS= read -r art; do files+=("$art"); done <"$WORK_DIR/project.$i"
+    progress "Measuring $(short_path "$project")…"
+    kb=$(measure_kb "$SIZE_TIMEOUT" "${files[@]}") || kb=""
+    [[ -n "$kb" && "$kb" -lt $MIN_PROJECT_KB ]] && continue
+
+    names=$(for art in "${files[@]}"; do printf '%s\n' "${art##*/}"; done | sort -u | paste -sd, - | sed 's/,/, /g')
+    PJ_DIR+=("$project")
+    PJ_KB+=("$kb")
+    PJ_NOTE+=("$names · $reason")
+    cp "$WORK_DIR/project.$i" "$WORK_DIR/pj.$((${#PJ_DIR[@]} - 1))"
+    [[ -n "$kb" ]] && PJ_TOTAL_KB=$((PJ_TOTAL_KB + kb))
+  done
+
+  sort_indexes PJ_KB PJ_ORDER
+}
+
+scan_large_files() {
+  local dirs=() dir file kb
+  for dir in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"} "${LARGE_FILE_DIRS[@]}"; do
+    [[ -d "$dir" ]] && dirs+=("$dir")
+  done
+  [[ ${#dirs[@]} -gt 0 ]] || return 0
+
+  progress 'Looking for files over 1 GB…'
+  find "${dirs[@]}" \
+    \( -name node_modules -o -name .git -o -name Library -o -name .Trash -o -name '*.app' \) -prune -o \
+    -type f -size +1G -print 2>/dev/null | sort -u >"$WORK_DIR/large"
+
+  : >"$WORK_DIR/large.sized"
+  while IFS= read -r file; do
+    kb=$(du -sk "$file" 2>/dev/null | awk '{ print $1 }')
+    printf '%s\t%s\n' "${kb:-0}" "$file" >>"$WORK_DIR/large.sized"
+  done <"$WORK_DIR/large"
+
+  while IFS="$(printf '\t')" read -r kb file; do
+    LARGE_KB+=("$kb")
+    LARGE_PATHS+=("$file")
+  done < <(sort -t "$(printf '\t')" -k1,1nr "$WORK_DIR/large.sized")
+}
+
+# --deep: things only an administrator can measure.
+SPOTLIGHT_KB=""
+SYSTEM_LABELS=()
+SYSTEM_KB=()
+DEEP_STATE="off"
+
+ensure_sudo() {
+  sudo -n true 2>/dev/null && return 0
+  { : </dev/tty; } 2>/dev/null || return 1
+  progress_done
+  printf '  %sYour password is needed to measure the Spotlight index and system folders.%s\n' \
+    "$DIM" "$RESET"
+  sudo -v </dev/tty
+}
+
+measure_spotlight() {
+  progress 'Measuring the Spotlight index…'
+  SPOTLIGHT_KB=$(measure_kb_sudo "$DEEP_TIMEOUT" "$DATA_VOLUME/.Spotlight-V100") || SPOTLIGHT_KB=""
+}
+
+scan_deep() {
+  local dir kb
+  $DEEP || return 0
+  if ! ensure_sudo; then
+    DEEP_STATE="denied"
+    return 0
+  fi
+  DEEP_STATE="done"
+  measure_spotlight
+  for dir in /Applications /Library /opt /private/var /usr/local /Users/Shared; do
+    [[ -d "$dir" ]] || continue
+    progress "Measuring $dir…"
+    kb=$(measure_kb_sudo "$DEEP_TIMEOUT" "$dir") || kb=""
+    SYSTEM_LABELS+=("$dir")
+    SYSTEM_KB+=("$kb")
+  done
+}
+
+collect_review_items() {
+  find_candidates
+  if have_git; then scan_worktrees; fi
+  scan_projects
+  progress_done
+}
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+size_or_unknown() {
+  if [[ -n "$1" ]]; then human_kb "$1"; else printf 'size unknown'; fi
+}
+
+print_item() {
+  # size, path, details
+  printf '   %s%9s%s  %s\n' "$BOLD" "$1" "$RESET" "$2"
+  [[ -n "${3:-}" ]] && printf '   %11s%s%s%s\n' '' "$DIM" "$3" "$RESET"
+  return 0
+}
+
+print_more() {
+  [[ $1 -gt 0 ]] && note "…and $1 more"
+  return 0
+}
+
+disk_summary() {
+  df -Pk "$DATA_VOLUME" 2>/dev/null | awk 'NR==2 {
+    used = $3 * 1024 / 1e9; free = $4 * 1024 / 1e9; total = used + free
+    printf "%.0f GB used of %.0f GB · %.1f GB free", used, total, free
+  }'
+}
+
+report() {
+  local i idx shown review_total roots="" root keep_count=0 trash_kb snapshots
+
+  for root in ${SCAN_ROOTS[@]+"${SCAN_ROOTS[@]}"}; do
+    roots="${roots:+$roots, }$(short_path "$root")"
+  done
+
+  printf '  Disk      %s%s%s\n' "$BOLD" "$(disk_summary)" "$RESET"
+  if [[ -n "$roots" ]]; then
+    printf '  Projects  %s\n' "$roots"
+  else
+    printf '  Projects  %snone found — add a folder with --path%s\n' "$YELLOW" "$RESET"
+  fi
+
+  # Green
+  section '🟢' "Safe to delete · $(human_kb "$JUNK_TOTAL_KB")"
+  note 'Caches that rebuild themselves. `purge-my-mac clean` removes them without asking.'
+  if [[ ${#JUNK_LABELS[@]} -eq 0 ]]; then
+    note 'Nothing worth mentioning.'
+  fi
+  for ((i = 0; i < ${#JUNK_LABELS[@]}; i++)); do
+    print_item "$(human_kb "${JUNK_KB[$i]}")" "${JUNK_LABELS[$i]}"
+  done
+
+  # Yellow
+  review_total=$((WT_REMOVABLE_KB + PJ_TOTAL_KB))
+  if [[ -n "$SPOTLIGHT_KB" && "$SPOTLIGHT_KB" -gt $SPOTLIGHT_WARN_KB ]]; then
+    review_total=$((review_total + SPOTLIGHT_KB))
+  fi
+  section '🟡' "Worth reviewing · $(human_kb "$review_total")"
+  note '`purge-my-mac clean` asks before each one.'
+
+  if [[ -n "$SPOTLIGHT_KB" && "$SPOTLIGHT_KB" -gt $SPOTLIGHT_WARN_KB ]]; then
+    printf '\n   %sSpotlight search index%s\n' "$BOLD" "$RESET"
+    print_item "$(human_kb "$SPOTLIGHT_KB")" 'Spotlight index' \
+      'Normally a few GB. Rebuilding it frees the space; your files are not touched.'
+  fi
+
+  shown=0
+  for idx in ${WT_ORDER[@]+"${WT_ORDER[@]}"}; do
+    ${WT_REMOVABLE[$idx]} || continue
+    if [[ $shown -eq 0 ]]; then
+      printf '\n   %sRepo copies (git worktrees) with no pending work%s\n' "$BOLD" "$RESET"
+    fi
+    shown=$((shown + 1))
+    [[ $shown -gt $LIST_LIMIT ]] && continue
+    print_item "$(size_or_unknown "${WT_KB[$idx]}")" "$(short_path "${WT_DIR[$idx]}")" "${WT_NOTE[$idx]}"
+  done
+  print_more $((shown - LIST_LIMIT))
+
+  if [[ ${#PJ_DIR[@]} -gt 0 ]]; then
+    printf '\n   %sDependencies and builds you can reinstall%s\n' "$BOLD" "$RESET"
+    shown=0
+    for idx in ${PJ_ORDER[@]+"${PJ_ORDER[@]}"}; do
+      shown=$((shown + 1))
+      [[ $shown -gt $LIST_LIMIT ]] && continue
+      print_item "$(size_or_unknown "${PJ_KB[$idx]}")" "$(short_path "${PJ_DIR[$idx]}")" "${PJ_NOTE[$idx]}"
+    done
+    print_more $((shown - LIST_LIMIT))
+  fi
+  if [[ $ACTIVE_PROJECTS -gt 0 ]]; then
+    printf '\n'
+    note "$ACTIVE_PROJECTS project(s) changed in the last $STALE_DAYS days were left alone."
+  fi
+  if [[ $review_total -eq 0 && $ACTIVE_PROJECTS -eq 0 ]]; then
+    note 'Nothing found.'
+  fi
+
+  # Red
+  section '🔴' 'Yours · never deleted'
+  note 'Shown so you know where the space goes. Decide yourself.'
+
+  shown=0
+  for idx in ${WT_ORDER[@]+"${WT_ORDER[@]}"}; do
+    ${WT_REMOVABLE[$idx]} && continue
+    if [[ $shown -eq 0 ]]; then
+      printf '\n   %sRepo copies with work that exists only on this Mac%s\n' "$BOLD" "$RESET"
+    fi
+    shown=$((shown + 1))
+    keep_count=$((keep_count + 1))
+    [[ $shown -gt $LIST_LIMIT ]] && continue
+    print_item "$(size_or_unknown "${WT_KB[$idx]}")" "$(short_path "${WT_DIR[$idx]}")" "${WT_NOTE[$idx]}"
+  done
+  print_more $((shown - LIST_LIMIT))
+
+  if [[ ${#LARGE_PATHS[@]} -gt 0 ]]; then
+    printf '\n   %sFiles over 1 GB%s\n' "$BOLD" "$RESET"
+    for ((i = 0; i < ${#LARGE_PATHS[@]} && i < LIST_LIMIT; i++)); do
+      print_item "$(human_kb "${LARGE_KB[$i]}")" "$(short_path "${LARGE_PATHS[$i]}")"
+    done
+    print_more $((${#LARGE_PATHS[@]} - LIST_LIMIT))
+    keep_count=$((keep_count + 1))
+  fi
+
+  if [[ $DOCKER_VOLUMES_KB -gt 0 ]]; then
+    printf '\n'
+    print_item "$(human_kb "$DOCKER_VOLUMES_KB")" 'Docker volumes' 'Usually local databases.'
+    keep_count=$((keep_count + 1))
+  fi
+  [[ $keep_count -eq 0 ]] && note 'Nothing large found.'
+
+  # Context
+  section 'ℹ️ ' 'Also good to know'
+  if [[ -d "$HOME/.Trash" ]]; then
+    if ls "$HOME/.Trash" >/dev/null 2>&1; then
+      trash_kb=$(measure_kb 30 "$HOME/.Trash") || trash_kb=""
+      [[ -n "$trash_kb" && "$trash_kb" -gt $((500 * 1024)) ]] &&
+        note "Trash: $(human_kb "$trash_kb") — empty it from Finder."
+    else
+      note 'Trash: not readable. Give Terminal Full Disk Access to include it.'
+    fi
+  fi
+  if command -v tmutil >/dev/null 2>&1; then
+    snapshots=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple' || true)
+    if [[ "${snapshots:-0}" -gt 0 ]]; then
+      note "Time Machine keeps $snapshots local snapshot(s). They hold on to deleted files"
+      note '  until macOS needs the space. To free it now: tmutil thinlocalsnapshots / 999999999999 4'
+    fi
+  fi
+  case "$DOCKER_STATE" in
+    stopped) note 'Docker is not running, so its images were not measured.' ;;
+  esac
+
+  case "$DEEP_STATE" in
+    off)
+      note 'Not measured: the Spotlight index and system folders.'
+      note '  Run `purge-my-mac --deep` to include them. Spotlight alone can grow to tens of GB.'
+      ;;
+    denied) note 'Spotlight and system folders were skipped: no administrator password.' ;;
+    done)
+      if [[ -n "$SPOTLIGHT_KB" && "$SPOTLIGHT_KB" -le $SPOTLIGHT_WARN_KB ]]; then
+        note "Spotlight index: $(human_kb "$SPOTLIGHT_KB") — normal."
+      elif [[ -z "$SPOTLIGHT_KB" ]]; then
+        note 'Spotlight index: could not be measured.'
+      fi
+      if [[ ${#SYSTEM_LABELS[@]} -gt 0 ]]; then
+        note 'Outside your user folder (apps and system, normally left alone):'
+        for ((i = 0; i < ${#SYSTEM_LABELS[@]}; i++)); do
+          note "  $(printf '%-15s %s' "${SYSTEM_LABELS[$i]}" "$(size_or_unknown "${SYSTEM_KB[$i]}")")"
+        done
+      fi
+      ;;
+  esac
+
+  printf '\n'
+  line
+  printf '  Nothing was deleted. Next: %spurge-my-mac clean%s\n' "$BOLD" "$RESET"
+  printf '  %sMissing a projects folder? purge-my-mac --path ~/Folder%s\n\n' "$DIM" "$RESET"
+}
+
+run_scan() {
+  printf '\n%s%s purge-my-mac%s  %swhere did my disk go?%s\n' "$BOLD" "$CYAN" "$RESET" "$DIM" "$RESET"
+  line
+  resolve_roots
+  scan_junk
+  collect_review_items
+  scan_large_files
+  scan_deep
+  progress_done
+  report
+}
+
+# ---------------------------------------------------------------------------
+# Cleaning
+# ---------------------------------------------------------------------------
 
 record_failure() {
   FAILED_COUNT=$((FAILED_COUNT + 1))
@@ -108,7 +954,12 @@ record_failure() {
 }
 
 show_reclaimed_so_far() {
-  printf '      %sReclaimed so far: %s GiB%s\n' "$DIM" "$(reclaimed_gib)" "$RESET"
+  printf '      %sReclaimed so far: %s GB%s\n' "$DIM" "$(reclaimed_gb)" "$RESET"
+}
+
+show_log_tail() {
+  [[ -s "$TMP_LOG" ]] || return 0
+  tail -n 4 "$TMP_LOG" | sed 's/^/      /'
 }
 
 run_step() {
@@ -123,17 +974,11 @@ run_step() {
   fi
 
   # Keep noisy tool output hidden unless a step fails.
-  if ! TMP_LOG=$(mktemp "${TMPDIR:-/tmp}/purge-my-mac.XXXXXX"); then
-    printf '  %s!%s %s %s(could not create a temporary log)%s\n' \
-      "$YELLOW" "$RESET" "$label" "$DIM" "$RESET"
-    record_failure "$label"
-    show_reclaimed_so_far
-    TMP_LOG=""
-    return 0
-  fi
+  TMP_LOG="$WORK_DIR/step.log"
+  : >"$TMP_LOG"
 
   # Animate only when the output is an interactive terminal.
-  if [[ -t 1 ]] && $COLOR; then
+  if $INTERACTIVE; then
     "$@" >"$TMP_LOG" 2>&1 &
     pid=$!
     CURSOR_HIDDEN=true
@@ -164,9 +1009,6 @@ run_step() {
     record_failure "$label"
     show_reclaimed_so_far
   fi
-
-  rm -f "$TMP_LOG"
-  TMP_LOG=""
   return 0
 }
 
@@ -200,11 +1042,15 @@ any_path_exists() {
 directory_has_entries() {
   local directory="$1"
   [[ -d "$directory" ]] || return 1
-  find "$directory" -mindepth 1 -print -quit 2>/dev/null | grep -q .
+  [[ -n "$(find "$directory" -mindepth 1 -print -quit 2>/dev/null)" ]]
 }
 
 path_size() {
   du -sh "$1" 2>/dev/null | awk 'NR==1 { print $1 }'
+}
+
+have_tty() {
+  { : </dev/tty; } 2>/dev/null
 }
 
 ask_yes_no() {
@@ -212,7 +1058,7 @@ ask_yes_no() {
   local answer
 
   # Prompt through the terminal even when stdin is redirected.
-  if ! { : </dev/tty; } 2>/dev/null; then
+  if ! have_tty; then
     printf '  %s○%s Interactive cleanup skipped %s(no terminal available)%s\n' \
       "$DIM" "$RESET" "$DIM" "$RESET"
     return 1
@@ -226,6 +1072,37 @@ ask_yes_no() {
       y|Y|yes|Yes|YES) return 0 ;;
       ""|n|N|no|No|NO) return 1 ;;
       *) printf '  Please answer yes or no.\n' >/dev/tty ;;
+    esac
+  done
+}
+
+# Per-item question inside a review group: y, n, a (yes to the rest), q (skip the rest).
+REVIEW_MODE="ask"
+
+ask_item() {
+  local prompt="$1"
+  local answer
+
+  case "$REVIEW_MODE" in
+    all) return 0 ;;
+    skip) return 1 ;;
+  esac
+  if ! have_tty; then
+    REVIEW_MODE="skip"
+    printf '  %s○%s Review skipped %s(no terminal available)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
+    return 1
+  fi
+
+  while true; do
+    printf '  %s%s%s %s[y/N/a=all/q=skip rest]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$RESET" >/dev/tty
+    if ! IFS= read -r answer </dev/tty; then REVIEW_MODE="skip"; return 1; fi
+
+    case "$answer" in
+      y|Y|yes|Yes|YES) return 0 ;;
+      ""|n|N|no|No|NO) return 1 ;;
+      a|A|all|All) REVIEW_MODE="all"; return 0 ;;
+      q|Q|quit|skip) REVIEW_MODE="skip"; return 1 ;;
+      *) printf '  Please answer y, n, a or q.\n' >/dev/tty ;;
     esac
   done
 }
@@ -285,7 +1162,7 @@ has_cursor_transcripts() {
   local root="$HOME/.cursor/projects"
 
   [[ -d "$root" ]] || return 1
-  find "$root" -type d -name 'agent-transcripts' -print -quit 2>/dev/null | grep -q .
+  [[ -n "$(find "$root" -type d -name 'agent-transcripts' -print -quit 2>/dev/null)" ]]
 }
 
 clean_cursor_transcripts() {
@@ -296,297 +1173,357 @@ clean_cursor_transcripts() {
   find "$root" -type d -name 'agent-transcripts' -prune -exec rm -rf -- {} \;
 }
 
-BEFORE=$(free_gib)
-
-printf '\n%s%s purge-my-mac%s  %smacOS development cleanup%s\n' "$BOLD" "$CYAN" "$RESET" "$DIM" "$RESET"
-line
-printf '  Free space  %s%s GiB%s\n' "$BOLD" "$BEFORE" "$RESET"
-$DRY_RUN && printf '  Run         %spreview%s\n' "$CYAN" "$RESET"
-
-section '🐳' 'Docker'
-if command -v docker >/dev/null 2>&1; then
-  if docker info >/dev/null 2>&1; then
-    run_step 'Build cache' docker builder prune -a -f
-    run_step 'Unused images' docker image prune -a -f
-  else
-    printf '  %s○%s Docker is not running\n' "$DIM" "$RESET"
-  fi
-else
-  skip_step 'Docker'
-fi
-
-section '📦' 'JavaScript'
-if command -v pnpm >/dev/null 2>&1; then
-  run_step 'pnpm store' pnpm store prune
-else
-  skip_step 'pnpm'
-fi
-
-if command -v npm >/dev/null 2>&1; then
-  run_step 'npm cache' npm cache clean --force
-  remove_paths 'npx temporary files and logs' "$HOME/.npm/_npx" "$HOME/.npm/_logs"
-else
-  skip_step 'npm'
-fi
-
-if command -v yarn >/dev/null 2>&1; then
-  run_step 'Yarn cache' yarn cache clean
-else
-  skip_step 'Yarn'
-fi
-
-section '🍺' 'Homebrew'
-if command -v brew >/dev/null 2>&1; then
-  run_step 'Old versions and downloads' brew cleanup -s
-else
-  skip_step 'Homebrew'
-fi
-
-section '🐍' 'Python'
-if command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
-  run_step 'pip cache' python3 -m pip cache purge
-elif command -v pip >/dev/null 2>&1; then
-  run_step 'pip cache' pip cache purge
-else
-  skip_step 'pip'
-fi
-
-section '🔥' 'Tools and applications'
-remove_paths 'Tool stores and caches' \
-  "$HOME/Library/pnpm/store" \
-  "$HOME/Library/Caches/pnpm" \
-  "$HOME/Library/Caches/Yarn" \
-  "$HOME/Library/Caches/typescript" \
-  "$HOME/Library/Caches/Cypress" \
-  "$HOME/Library/Caches/ms-playwright" \
-  "$HOME/Library/Caches/ms-playwright-go" \
-  "$HOME/Library/Caches/electron" \
-  "$HOME/Library/Caches/CocoaPods" \
-  "$HOME/Library/Caches/pip" \
-  "$HOME/Library/Caches/Homebrew"
-
-XCODE_DERIVED_DATA="$HOME/Library/Developer/Xcode/DerivedData"
-if [[ -e "$XCODE_DERIVED_DATA" ]]; then
-  if stop_processes 'Xcode' 'Xcode' 'xcodebuild' 'XCBBuildService'; then
-    remove_paths 'Xcode DerivedData' "$XCODE_DERIVED_DATA"
-  fi
-else
-  printf '  %s○%s Xcode DerivedData %s(already clean)%s\n' \
-    "$DIM" "$RESET" "$DIM" "$RESET"
-fi
-
-CODE_DIR="$HOME/Library/Application Support/Code"
-if [[ -d "$CODE_DIR" ]]; then
-  VSCODE_CACHE_PATHS=(
-    "$CODE_DIR/Cache"
-    "$CODE_DIR/CachedData"
-    "$CODE_DIR/Code Cache"
-    "$CODE_DIR/GPUCache"
-    "$CODE_DIR/DawnGraphiteCache"
-    "$CODE_DIR/DawnWebGPUCache"
-    "$CODE_DIR/Crashpad"
-    "$CODE_DIR/logs"
-    "$CODE_DIR/Service Worker/CacheStorage"
-  )
-  if any_path_exists "${VSCODE_CACHE_PATHS[@]}"; then
-    if stop_processes 'VS Code' \
-        'Code' 'Code Helper' 'Code Helper \(GPU\)' \
-        'Code Helper \(Plugin\)' 'Code Helper \(Renderer\)'; then
-      remove_paths 'VS Code caches' "${VSCODE_CACHE_PATHS[@]}"
+clean_caches() {
+  section '🐳' 'Docker'
+  if command -v docker >/dev/null 2>&1; then
+    if docker info >/dev/null 2>&1; then
+      run_step 'Build cache' docker builder prune -a -f
+      run_step 'Unused images' docker image prune -a -f
+    else
+      printf '  %s○%s Docker is not running\n' "$DIM" "$RESET"
     fi
   else
-    printf '  %s○%s VS Code caches %s(already clean)%s\n' \
+    skip_step 'Docker'
+  fi
+
+  section '📦' 'JavaScript'
+  if command -v pnpm >/dev/null 2>&1; then
+    run_step 'pnpm store' pnpm store prune
+  else
+    skip_step 'pnpm'
+  fi
+
+  if command -v npm >/dev/null 2>&1; then
+    run_step 'npm cache' npm cache clean --force
+    remove_paths 'npx temporary files and logs' "$HOME/.npm/_npx" "$HOME/.npm/_logs"
+  else
+    skip_step 'npm'
+  fi
+
+  if command -v yarn >/dev/null 2>&1; then
+    run_step 'Yarn cache' yarn cache clean
+  else
+    skip_step 'Yarn'
+  fi
+
+  section '🍺' 'Homebrew'
+  if command -v brew >/dev/null 2>&1; then
+    run_step 'Old versions and downloads' brew cleanup -s
+  else
+    skip_step 'Homebrew'
+  fi
+
+  section '🐍' 'Python'
+  if command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
+    run_step 'pip cache' python3 -m pip cache purge
+  elif command -v pip >/dev/null 2>&1; then
+    run_step 'pip cache' pip cache purge
+  else
+    skip_step 'pip'
+  fi
+
+  section '🔥' 'Tools and applications'
+  remove_paths 'Tool stores and caches' "${TOOL_CACHE_PATHS[@]}"
+
+  if [[ -e "$XCODE_DERIVED_DATA" ]]; then
+    if stop_processes 'Xcode' 'Xcode' 'xcodebuild' 'XCBBuildService'; then
+      remove_paths 'Xcode DerivedData' "$XCODE_DERIVED_DATA"
+    fi
+  else
+    printf '  %s○%s Xcode DerivedData %s(already clean)%s\n' \
       "$DIM" "$RESET" "$DIM" "$RESET"
   fi
-  printf '  %sSettings, keybindings, extensions, and chats are preserved.%s\n' "$DIM" "$RESET"
-else
-  skip_step 'VS Code'
-fi
 
-CURSOR_DIR="$HOME/Library/Application Support/Cursor"
-if [[ -d "$CURSOR_DIR" ]]; then
-  CURSOR_CACHE_PATHS=(
-    "$CURSOR_DIR/Cache"
-    "$CURSOR_DIR/CachedData"
-    "$CURSOR_DIR/Code Cache"
-    "$CURSOR_DIR/GPUCache"
-    "$CURSOR_DIR/DawnGraphiteCache"
-    "$CURSOR_DIR/DawnWebGPUCache"
-    "$CURSOR_DIR/Crashpad"
-    "$CURSOR_DIR/logs"
-    "$CURSOR_DIR/Service Worker/CacheStorage"
-  )
-  if any_path_exists "${CURSOR_CACHE_PATHS[@]}"; then
-    if stop_processes 'Cursor' \
-        'Cursor' 'Cursor Helper' 'Cursor Helper \(GPU\)' \
-        'Cursor Helper \(Plugin\)' 'Cursor Helper \(Renderer\)'; then
-      remove_paths 'Cursor caches' "${CURSOR_CACHE_PATHS[@]}"
+  if [[ -d "$CODE_DIR" ]]; then
+    if any_path_exists "${VSCODE_CACHE_PATHS[@]}"; then
+      if stop_processes 'VS Code' \
+          'Code' 'Code Helper' 'Code Helper \(GPU\)' \
+          'Code Helper \(Plugin\)' 'Code Helper \(Renderer\)'; then
+        remove_paths 'VS Code caches' "${VSCODE_CACHE_PATHS[@]}"
+      fi
+    else
+      printf '  %s○%s VS Code caches %s(already clean)%s\n' \
+        "$DIM" "$RESET" "$DIM" "$RESET"
     fi
+    printf '  %sSettings, keybindings, extensions, and chats are preserved.%s\n' "$DIM" "$RESET"
   else
-    printf '  %s○%s Cursor caches %s(already clean)%s\n' \
-      "$DIM" "$RESET" "$DIM" "$RESET"
+    skip_step 'VS Code'
   fi
-  printf '  %sSettings, keybindings, extensions, and chats are preserved.%s\n' "$DIM" "$RESET"
-else
-  skip_step 'Cursor'
-fi
 
-CODEX_DATA_DIR="${CODEX_HOME:-$HOME/.codex}"
-CODEX_TEMP_DIR="$CODEX_DATA_DIR/.tmp"
-CODEX_CACHE_DIR="$CODEX_DATA_DIR/cache"
-CODEX_CACHE_PATHS=(
-  "$CODEX_TEMP_DIR"
-  "$CODEX_CACHE_DIR"
-)
-
-if any_path_exists "${CODEX_CACHE_PATHS[@]}"; then
-  if stop_processes 'Codex' \
-      'Codex' 'codex' 'Codex Helper' 'Codex Helper \(GPU\)' \
-      'Codex Helper \(Plugin\)' 'Codex Helper \(Renderer\)'; then
-    if [[ -e "$CODEX_TEMP_DIR" ]]; then
-      CODEX_TEMP_SIZE=$(path_size "$CODEX_TEMP_DIR")
-      remove_paths "Codex temporary files · ${CODEX_TEMP_SIZE:-unknown size}" "$CODEX_TEMP_DIR"
+  if [[ -d "$CURSOR_DIR" ]]; then
+    if any_path_exists "${CURSOR_CACHE_PATHS[@]}"; then
+      if stop_processes 'Cursor' \
+          'Cursor' 'Cursor Helper' 'Cursor Helper \(GPU\)' \
+          'Cursor Helper \(Plugin\)' 'Cursor Helper \(Renderer\)'; then
+        remove_paths 'Cursor caches' "${CURSOR_CACHE_PATHS[@]}"
+      fi
+    else
+      printf '  %s○%s Cursor caches %s(already clean)%s\n' \
+        "$DIM" "$RESET" "$DIM" "$RESET"
     fi
-    if [[ -e "$CODEX_CACHE_DIR" ]]; then
-      CODEX_CACHE_SIZE=$(path_size "$CODEX_CACHE_DIR")
-      remove_paths "Codex cache · ${CODEX_CACHE_SIZE:-unknown size}" "$CODEX_CACHE_DIR"
-    fi
+    printf '  %sSettings, keybindings, extensions, and chats are preserved.%s\n' "$DIM" "$RESET"
+  else
+    skip_step 'Cursor'
   fi
-else
-  printf '  %s○%s Codex temporary files and cache %s(already clean)%s\n' \
-    "$DIM" "$RESET" "$DIM" "$RESET"
-fi
-printf '  %sSession history is handled separately; plugins, logs, settings, and authentication are preserved.%s\n' \
-  "$DIM" "$RESET"
 
-section '💬' 'Optional history cleanup'
-
-CODEX_SESSIONS="$CODEX_DATA_DIR/sessions"
-CODEX_ARCHIVED_SESSIONS="$CODEX_DATA_DIR/archived_sessions"
-CODEX_SESSION_PATHS=("$CODEX_SESSIONS" "$CODEX_ARCHIVED_SESSIONS")
-
-if directory_has_entries "$CODEX_SESSIONS" || directory_has_entries "$CODEX_ARCHIVED_SESSIONS"; then
-  printf '\n  %sCodex local session history%s\n' "$BOLD" "$RESET"
-  if directory_has_entries "$CODEX_SESSIONS"; then
-    CODEX_SESSIONS_SIZE=$(path_size "$CODEX_SESSIONS")
-    printf '  Current sessions   %s%s%s\n' "$CYAN" "${CODEX_SESSIONS_SIZE:-unknown size}" "$RESET"
-  fi
-  if directory_has_entries "$CODEX_ARCHIVED_SESSIONS"; then
-    CODEX_ARCHIVE_SIZE=$(path_size "$CODEX_ARCHIVED_SESSIONS")
-    printf '  Archived sessions  %s%s%s\n' "$CYAN" "${CODEX_ARCHIVE_SIZE:-unknown size}" "$RESET"
-  fi
-  printf '  %sThis permanently removes all local Codex chats and session history.%s\n' \
-    "$YELLOW" "$RESET"
-  printf '  %sConfiguration, plugins, logs, and authentication are preserved.%s\n' \
-    "$DIM" "$RESET"
-
-  if $DRY_RUN; then
-    printf '  %s◇%s Would ask whether to remove all local Codex sessions\n' "$CYAN" "$RESET"
-  elif ask_yes_no 'Delete all local Codex chats and session history?'; then
+  local codex_temp_size codex_cache_size
+  if any_path_exists "${CODEX_CACHE_PATHS[@]}"; then
     if stop_processes 'Codex' \
         'Codex' 'codex' 'Codex Helper' 'Codex Helper \(GPU\)' \
         'Codex Helper \(Plugin\)' 'Codex Helper \(Renderer\)'; then
-      remove_paths 'Codex local session history' "${CODEX_SESSION_PATHS[@]}"
-    fi
-  else
-    printf '  %s○%s Codex local session history preserved\n' "$DIM" "$RESET"
-  fi
-else
-  printf '  %s○%s Codex local session history %s(already clean)%s\n' \
-    "$DIM" "$RESET" "$DIM" "$RESET"
-fi
-
-CURSOR_STATE_DIR="$CURSOR_DIR/User/globalStorage"
-CURSOR_CHAT_PATHS=(
-  "$CURSOR_STATE_DIR/state.vscdb"
-  "$CURSOR_STATE_DIR/state.vscdb-wal"
-  "$CURSOR_STATE_DIR/state.vscdb-shm"
-  "$CURSOR_STATE_DIR/state.vscdb.backup"
-  "$CURSOR_STATE_DIR/conversation-search.db"
-  "$CURSOR_STATE_DIR/conversation-search.db-wal"
-  "$CURSOR_STATE_DIR/conversation-search.db-shm"
-  "$CURSOR_DIR/User/workspaceStorage"
-)
-
-CURSOR_HAS_CHAT_DATA=false
-for path in "${CURSOR_CHAT_PATHS[@]}"; do
-  if [[ -e "$path" ]]; then
-    CURSOR_HAS_CHAT_DATA=true
-    break
-  fi
-done
-if has_cursor_transcripts; then CURSOR_HAS_CHAT_DATA=true; fi
-
-if $CURSOR_HAS_CHAT_DATA; then
-  printf '\n  %sCursor chat cleanup%s\n' "$BOLD" "$RESET"
-  printf '  %sThis permanently removes local Cursor chat/agent history and workspace state.%s\n' \
-    "$YELLOW" "$RESET"
-  printf '  %sSettings, keybindings, and extensions are preserved.%s\n' "$DIM" "$RESET"
-
-  if $DRY_RUN; then
-    printf '  %s◇%s Would ask whether to remove Cursor chat history\n' "$CYAN" "$RESET"
-  elif ask_yes_no 'Delete all local Cursor chats and agent history?'; then
-    if stop_processes 'Cursor' \
-        'Cursor' 'Cursor Helper' 'Cursor Helper \(GPU\)' \
-        'Cursor Helper \(Plugin\)' 'Cursor Helper \(Renderer\)'; then
-      remove_paths 'Cursor chat and workspace databases' "${CURSOR_CHAT_PATHS[@]}"
-      if has_cursor_transcripts; then
-        run_step 'Cursor agent transcripts' clean_cursor_transcripts
+      if [[ -e "$CODEX_TEMP_DIR" ]]; then
+        codex_temp_size=$(path_size "$CODEX_TEMP_DIR")
+        remove_paths "Codex temporary files · ${codex_temp_size:-unknown size}" "$CODEX_TEMP_DIR"
+      fi
+      if [[ -e "$CODEX_CACHE_DIR" ]]; then
+        codex_cache_size=$(path_size "$CODEX_CACHE_DIR")
+        remove_paths "Codex cache · ${codex_cache_size:-unknown size}" "$CODEX_CACHE_DIR"
       fi
     fi
   else
-    printf '  %s○%s Cursor chats preserved\n' "$DIM" "$RESET"
+    printf '  %s○%s Codex temporary files and cache %s(already clean)%s\n' \
+      "$DIM" "$RESET" "$DIM" "$RESET"
   fi
-else
-  printf '  %s○%s Cursor chats %s(already clean)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
-fi
+  printf '  %sSession history is handled separately; plugins, logs, settings, and authentication are preserved.%s\n' \
+    "$DIM" "$RESET"
+}
 
-VSCODE_WORKSPACE_STORAGE="$CODE_DIR/User/workspaceStorage"
-VSCODE_GLOBAL_STATE="$CODE_DIR/User/globalStorage/state.vscdb"
-if [[ -e "$VSCODE_WORKSPACE_STORAGE" ]]; then
-  printf '\n  %sVS Code chat cleanup%s\n' "$BOLD" "$RESET"
-  printf '  %sThis removes local chat history and workspace state stored by VS Code.%s\n' \
-    "$YELLOW" "$RESET"
-  printf '  %sSettings, keybindings, and extensions are preserved.%s\n' "$DIM" "$RESET"
+# Worktrees, idle project folders and (with --deep) the Spotlight index.
+clean_review() {
+  local idx size label files art question
 
-  if $DRY_RUN; then
-    printf '  %s◇%s Would ask whether to remove VS Code chat/workspace history\n' \
-      "$CYAN" "$RESET"
-  elif ask_yes_no 'Delete local VS Code chat and workspace history?'; then
-    if stop_processes 'VS Code' \
-        'Code' 'Code Helper' 'Code Helper \(GPU\)' \
-        'Code Helper \(Plugin\)' 'Code Helper \(Renderer\)'; then
-      remove_paths 'VS Code chat and workspace state' "$VSCODE_WORKSPACE_STORAGE"
+  section '🟡' 'Review'
+  if ! have_tty && ! $DRY_RUN; then
+    printf '  %s○%s Skipped %s(no terminal to ask in)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
+    return 0
+  fi
+
+  printf '  %sLooking for repo copies and idle projects. This can take a minute…%s\n' "$DIM" "$RESET"
+  resolve_roots
+  collect_review_items
+
+  if [[ ${#WT_DIR[@]} -eq 0 && ${#PJ_DIR[@]} -eq 0 ]]; then
+    printf '  %s○%s No repo copies or idle projects found\n' "$DIM" "$RESET"
+  else
+    printf '  %sClose editors, dev servers and agents that use these folders first.%s\n' \
+      "$YELLOW" "$RESET"
+  fi
+
+  # Clean worktrees: `git worktree remove` without --force refuses anything uncommitted.
+  REVIEW_MODE="ask"
+  for idx in ${WT_ORDER[@]+"${WT_ORDER[@]}"}; do
+    ${WT_REMOVABLE[$idx]} || continue
+    size=$(size_or_unknown "${WT_KB[$idx]}")
+    label="Repo copy $(short_path "${WT_DIR[$idx]}") · $size"
+    printf '\n  %s%s%s\n' "$DIM" "${WT_NOTE[$idx]}" "$RESET"
+    if $DRY_RUN; then
+      printf '  %s◇%s Would ask: remove %s\n' "$CYAN" "$RESET" "$label"
+    elif ask_item "Remove $label?"; then
+      run_step "Removed $label" git -C "${WT_MAIN[$idx]}" worktree remove "${WT_DIR[$idx]}"
+    fi
+  done
+
+  for idx in ${WT_ORDER[@]+"${WT_ORDER[@]}"}; do
+    ${WT_REMOVABLE[$idx]} && continue
+    printf '  %s○%s Kept %s %s(%s)%s\n' "$DIM" "$RESET" \
+      "$(short_path "${WT_DIR[$idx]}")" "$DIM" "${WT_NOTE[$idx]}" "$RESET"
+  done
+
+  # Rebuildable folders: the project's code is never touched.
+  REVIEW_MODE="ask"
+  for idx in ${PJ_ORDER[@]+"${PJ_ORDER[@]}"}; do
+    files=()
+    while IFS= read -r art; do files+=("$art"); done <"$WORK_DIR/pj.$idx"
+    size=$(size_or_unknown "${PJ_KB[$idx]}")
+    label="$(short_path "${PJ_DIR[$idx]}") · $size"
+    printf '\n  %s%s%s\n' "$DIM" "${PJ_NOTE[$idx]}" "$RESET"
+    if $DRY_RUN; then
+      printf '  %s◇%s Would ask: delete dependencies and builds in %s\n' "$CYAN" "$RESET" "$label"
+    elif ask_item "Delete dependencies and builds in $label?"; then
+      remove_paths "Cleared $label" "${files[@]}"
+    fi
+  done
+  if [[ ${#PJ_DIR[@]} -gt 0 ]]; then
+    printf '\n  %sReinstall when you return to a project: pnpm install (or npm/yarn).%s\n' "$DIM" "$RESET"
+  fi
+
+  # Spotlight
+  if $DEEP; then
+    if ! ensure_sudo; then
+      printf '  %s○%s Spotlight check skipped %s(no administrator password)%s\n' \
+        "$DIM" "$RESET" "$DIM" "$RESET"
+      return 0
+    fi
+    measure_spotlight
+    progress_done
+    if [[ -z "$SPOTLIGHT_KB" ]]; then
+      printf '  %s!%s Spotlight index could not be measured\n' "$YELLOW" "$RESET"
+    elif [[ "$SPOTLIGHT_KB" -le $SPOTLIGHT_WARN_KB ]]; then
+      printf '  %s✓%s Spotlight index is a normal size %s(%s)%s\n' \
+        "$GREEN" "$RESET" "$DIM" "$(human_kb "$SPOTLIGHT_KB")" "$RESET"
+    else
+      question="Rebuild the Spotlight index ($(human_kb "$SPOTLIGHT_KB"))?"
+      printf '\n  %sYour files are not touched. Search results are incomplete while macOS rebuilds it.%s\n' \
+        "$DIM" "$RESET"
+      if $DRY_RUN; then
+        printf '  %s◇%s Would ask: %s\n' "$CYAN" "$RESET" "$question"
+      elif ask_yes_no "$question" && ensure_sudo; then
+        run_step 'Spotlight index reset' sudo -n mdutil -E "$DATA_VOLUME"
+        printf '  %sTo keep it small, add your project folders in System Settings →%s\n' "$DIM" "$RESET"
+        printf '  %sSpotlight → Search Privacy.%s\n' "$DIM" "$RESET"
+      fi
     fi
   else
-    printf '  %s○%s VS Code chats preserved\n' "$DIM" "$RESET"
+    printf '\n  %s○%s Spotlight index not checked %s(add --deep)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
   fi
-elif [[ -e "$VSCODE_GLOBAL_STATE" ]]; then
-  printf '  %s○%s VS Code workspace chats %s(not found)%s\n' \
-    "$DIM" "$RESET" "$DIM" "$RESET"
-  printf '  %sGlobal VS Code state is preserved because it may contain unrelated data.%s\n' \
-    "$DIM" "$RESET"
-else
-  printf '  %s○%s VS Code chats %s(already clean)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
-fi
+}
 
-AFTER=$(free_gib)
-RECOVERED=$(reclaimed_gib "$AFTER")
+clean_history() {
+  local path codex_sessions_size codex_archive_size
+  local codex_sessions="$CODEX_DATA_DIR/sessions"
+  local codex_archived="$CODEX_DATA_DIR/archived_sessions"
 
-printf '\n'
-line
-if $DRY_RUN; then
-  printf '%s◇ Preview complete%s — no files were removed.\n\n' "$CYAN" "$RESET"
-else
+  section '💬' 'Optional history cleanup'
+
+  if directory_has_entries "$codex_sessions" || directory_has_entries "$codex_archived"; then
+    printf '\n  %sCodex local session history%s\n' "$BOLD" "$RESET"
+    if directory_has_entries "$codex_sessions"; then
+      codex_sessions_size=$(path_size "$codex_sessions")
+      printf '  Current sessions   %s%s%s\n' "$CYAN" "${codex_sessions_size:-unknown size}" "$RESET"
+    fi
+    if directory_has_entries "$codex_archived"; then
+      codex_archive_size=$(path_size "$codex_archived")
+      printf '  Archived sessions  %s%s%s\n' "$CYAN" "${codex_archive_size:-unknown size}" "$RESET"
+    fi
+    printf '  %sThis permanently removes all local Codex chats and session history.%s\n' \
+      "$YELLOW" "$RESET"
+    printf '  %sConfiguration, plugins, logs, and authentication are preserved.%s\n' \
+      "$DIM" "$RESET"
+
+    if $DRY_RUN; then
+      printf '  %s◇%s Would ask whether to remove all local Codex sessions\n' "$CYAN" "$RESET"
+    elif ask_yes_no 'Delete all local Codex chats and session history?'; then
+      if stop_processes 'Codex' \
+          'Codex' 'codex' 'Codex Helper' 'Codex Helper \(GPU\)' \
+          'Codex Helper \(Plugin\)' 'Codex Helper \(Renderer\)'; then
+        remove_paths 'Codex local session history' "$codex_sessions" "$codex_archived"
+      fi
+    else
+      printf '  %s○%s Codex local session history preserved\n' "$DIM" "$RESET"
+    fi
+  else
+    printf '  %s○%s Codex local session history %s(already clean)%s\n' \
+      "$DIM" "$RESET" "$DIM" "$RESET"
+  fi
+
+  local cursor_state_dir="$CURSOR_DIR/User/globalStorage"
+  local cursor_chat_paths=(
+    "$cursor_state_dir/state.vscdb"
+    "$cursor_state_dir/state.vscdb-wal"
+    "$cursor_state_dir/state.vscdb-shm"
+    "$cursor_state_dir/state.vscdb.backup"
+    "$cursor_state_dir/conversation-search.db"
+    "$cursor_state_dir/conversation-search.db-wal"
+    "$cursor_state_dir/conversation-search.db-shm"
+    "$CURSOR_DIR/User/workspaceStorage"
+  )
+
+  local cursor_has_chat_data=false
+  for path in "${cursor_chat_paths[@]}"; do
+    if [[ -e "$path" ]]; then
+      cursor_has_chat_data=true
+      break
+    fi
+  done
+  if has_cursor_transcripts; then cursor_has_chat_data=true; fi
+
+  if $cursor_has_chat_data; then
+    printf '\n  %sCursor chat cleanup%s\n' "$BOLD" "$RESET"
+    printf '  %sThis permanently removes local Cursor chat/agent history and workspace state.%s\n' \
+      "$YELLOW" "$RESET"
+    printf '  %sSettings, keybindings, and extensions are preserved.%s\n' "$DIM" "$RESET"
+
+    if $DRY_RUN; then
+      printf '  %s◇%s Would ask whether to remove Cursor chat history\n' "$CYAN" "$RESET"
+    elif ask_yes_no 'Delete all local Cursor chats and agent history?'; then
+      if stop_processes 'Cursor' \
+          'Cursor' 'Cursor Helper' 'Cursor Helper \(GPU\)' \
+          'Cursor Helper \(Plugin\)' 'Cursor Helper \(Renderer\)'; then
+        remove_paths 'Cursor chat and workspace databases' "${cursor_chat_paths[@]}"
+        if has_cursor_transcripts; then
+          run_step 'Cursor agent transcripts' clean_cursor_transcripts
+        fi
+      fi
+    else
+      printf '  %s○%s Cursor chats preserved\n' "$DIM" "$RESET"
+    fi
+  else
+    printf '  %s○%s Cursor chats %s(already clean)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
+  fi
+
+  local vscode_workspace_storage="$CODE_DIR/User/workspaceStorage"
+  local vscode_global_state="$CODE_DIR/User/globalStorage/state.vscdb"
+  if [[ -e "$vscode_workspace_storage" ]]; then
+    printf '\n  %sVS Code chat cleanup%s\n' "$BOLD" "$RESET"
+    printf '  %sThis removes local chat history and workspace state stored by VS Code.%s\n' \
+      "$YELLOW" "$RESET"
+    printf '  %sSettings, keybindings, and extensions are preserved.%s\n' "$DIM" "$RESET"
+
+    if $DRY_RUN; then
+      printf '  %s◇%s Would ask whether to remove VS Code chat/workspace history\n' \
+        "$CYAN" "$RESET"
+    elif ask_yes_no 'Delete local VS Code chat and workspace history?'; then
+      if stop_processes 'VS Code' \
+          'Code' 'Code Helper' 'Code Helper \(GPU\)' \
+          'Code Helper \(Plugin\)' 'Code Helper \(Renderer\)'; then
+        remove_paths 'VS Code chat and workspace state' "$vscode_workspace_storage"
+      fi
+    else
+      printf '  %s○%s VS Code chats preserved\n' "$DIM" "$RESET"
+    fi
+  elif [[ -e "$vscode_global_state" ]]; then
+    printf '  %s○%s VS Code workspace chats %s(not found)%s\n' \
+      "$DIM" "$RESET" "$DIM" "$RESET"
+    printf '  %sGlobal VS Code state is preserved because it may contain unrelated data.%s\n' \
+      "$DIM" "$RESET"
+  else
+    printf '  %s○%s VS Code chats %s(already clean)%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
+  fi
+}
+
+run_clean() {
+  local after recovered step
+
+  BEFORE=$(free_gb)
+  printf '\n%s%s purge-my-mac%s  %smacOS development cleanup%s\n' "$BOLD" "$CYAN" "$RESET" "$DIM" "$RESET"
+  line
+  printf '  Free space  %s%s GB%s\n' "$BOLD" "$BEFORE" "$RESET"
+  $DRY_RUN && printf '  Run         %spreview%s\n' "$CYAN" "$RESET"
+
+  clean_caches
+  clean_review
+  clean_history
+
+  after=$(free_gb)
+  recovered=$(reclaimed_gb "$after")
+
+  printf '\n'
+  line
+  if $DRY_RUN; then
+    printf '%s◇ Preview complete%s — no files were removed.\n\n' "$CYAN" "$RESET"
+    return 0
+  fi
+
   if [[ $FAILED_COUNT -eq 0 ]]; then
     printf '%s✓ Cleanup complete%s\n\n' "$GREEN" "$RESET"
   else
     printf '%s! Cleanup finished with %s warning(s)%s\n\n' \
       "$YELLOW" "$FAILED_COUNT" "$RESET"
   fi
-  printf '  Before     %s GiB free\n' "$BEFORE"
-  printf '  After      %s GiB free\n' "$AFTER"
-  printf '  Reclaimed  %s%s GiB%s\n\n' "$BOLD" "$RECOVERED" "$RESET"
+  printf '  Before     %s GB free\n' "$BEFORE"
+  printf '  After      %s GB free\n' "$after"
+  printf '  Reclaimed  %s%s GB%s\n\n' "$BOLD" "$recovered" "$RESET"
+  printf '  %sLarge files are never deleted. Run purge-my-mac to see them.%s\n\n' "$DIM" "$RESET"
 
   if [[ $FAILED_COUNT -gt 0 ]]; then
     printf '  %sFailed steps:%s\n' "$YELLOW" "$RESET"
@@ -594,6 +1531,18 @@ else
       printf '    - %s\n' "$step"
     done
     printf '\n'
-    exit 1
+    return 1
   fi
-fi
+}
+
+BEFORE=$(free_gb)
+case "$COMMAND" in
+  scan) run_scan ;;
+  clean)
+    if [[ "$(uname -s)" != "Darwin" && -z "${PURGE_MY_MAC_ANY_OS:-}" ]] && ! $DRY_RUN; then
+      printf '%sclean only runs on macOS; use --dry-run to preview.%s\n' "$RED" "$RESET" >&2
+      exit 1
+    fi
+    run_clean
+    ;;
+esac

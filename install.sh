@@ -43,4 +43,4 @@ case ":$PATH:" in
     ;;
 esac
 
-printf '\n  Run: purge-my-mac --dry-run\n\n'
+printf '\n  Run: purge-my-mac\n\n'

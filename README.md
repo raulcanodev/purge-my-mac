@@ -20,17 +20,48 @@ purge-my-mac
 
 ![purge-my-mac in action](./purgue-my-mac.gif)
 
-> Want to look before touching anything? Run `purge-my-mac --dry-run`.
+It starts with a **read-only report** of where your disk went, in plain language:
+
+```
+🟢  Safe to delete · 14.2 GB          caches that rebuild themselves
+🟡  Worth reviewing · 38.0 GB         repo copies with no pending work, idle node_modules, Spotlight
+🔴  Yours · never deleted             uncommitted work, files over 1 GB, Docker volumes
+```
+
+Nothing is deleted until you run `purge-my-mac clean`.
 
 ## Usage
 
 ```bash
-purge-my-mac             # run the full cleanup
-purge-my-mac --dry-run   # preview without deleting anything
-purge-my-mac --help      # show all options
+purge-my-mac                  # read-only report (default)
+purge-my-mac --deep           # also measure the Spotlight index and system folders (asks for your password)
+purge-my-mac clean            # remove caches, then ask before each repo copy or project folder
+purge-my-mac clean --deep     # also offer to rebuild an oversized Spotlight index
+purge-my-mac clean --dry-run  # preview the cleanup without deleting or asking anything
+purge-my-mac --path ~/Work    # look for projects in another folder too (repeatable)
+purge-my-mac --days 60        # call a project idle after 60 days instead of 30
+purge-my-mac --help           # show all options
 ```
 
-## What it cleans
+Projects are looked up in `~/Developer`, `~/Projects`, `~/Sites`, `~/Code`, `~/dev`, `~/src`, `~/repos`, `~/work` and similar folders. To always include others, list them one per line in `~/.config/purge-my-mac/paths`.
+
+## What the report checks
+
+| Finding | How it is judged | What `clean` does |
+| --- | --- | --- |
+| Tool caches (see below) | Always regenerable | Removes them without asking |
+| Git worktrees (extra repo copies, often left by coding agents) | No uncommitted changes, not locked, not a detached commit that would be lost | Asks, then runs `git worktree remove` (never `--force`). Unpushed commits stay on their branch. Ignored files such as `.env` are lost and the prompt says so |
+| Worktrees with uncommitted work | Shown as yours | Never removed; only their `node_modules` and builds are offered |
+| `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache` | Project has no commits and no file changes in the last 30 days | Asks per project, deletes only those folders |
+| Spotlight index (`--deep`) | Larger than 10 GB (normally a few GB) | Asks, then runs `sudo mdutil -E` to rebuild it. Your files are not touched |
+| Files over 1 GB in projects, Downloads, Desktop, Documents and Movies | Shown as yours | Never deleted |
+| Docker volumes, Trash, Time Machine local snapshots | Shown for context | Never deleted |
+
+When asked about several items you can answer `a` to accept the rest of the group or `q` to skip it. Close editors, dev servers and agents that use those folders first.
+
+Sizes are measured with `du`. pnpm hard links can make dependency folders look larger than the space they really free; the before/after free space at the end of `clean` is the real number.
+
+## Caches it cleans
 
 Regenerable caches and unused resources are removed automatically. History and workspace state always require explicit confirmation.
 
@@ -56,7 +87,7 @@ Xcode, VS Code, Cursor, and Codex are stopped with `pkill` before their files ar
 
 Run `purge-my-mac` from Terminal, not from inside Codex or another app it may stop.
 
-Failures do not hide successful work: the failing step and its last output are shown immediately, along with the space reclaimed so far. A final warning summary lists every failed step and the total space still recovered. `--dry-run` never prompts, stops applications, or removes files.
+Failures do not hide successful work: the failing step and its last output are shown immediately, along with the space reclaimed so far. A final warning summary lists every failed step and the total space still recovered. `clean --dry-run` never prompts, stops applications, or removes files.
 
 If `CODEX_HOME` is set, it is used instead of `~/.codex`. ChatGPT Atlas browser data is not managed because it may contain history, cookies, settings, and site storage—not just cache.
 
@@ -71,8 +102,10 @@ rm ~/.local/bin/purge-my-mac
 ## Compatibility and safety
 
 - Built for macOS and compatible with the system Bash.
+- The default report is read-only.
 - Automatically removes only regenerable caches and unused Docker resources.
-- Requires explicit confirmation before removing chat history, Codex sessions, or workspace state.
+- Requires explicit confirmation before removing a worktree, project dependencies, the Spotlight index, chat history, Codex sessions, or workspace state.
+- Never deletes uncommitted work, large files, or Docker volumes.
 - Keeps going when a tool fails and displays the error instead of hiding it.
 - Respects [`NO_COLOR`](https://no-color.org/) and disables animations when output is redirected.
 
@@ -82,7 +115,10 @@ The reported savings compare free disk space before and after the run. Other pro
 
 ```bash
 bash -n purge-my-mac install.sh
-./purge-my-mac --dry-run --no-color
+./purge-my-mac --no-color
+./purge-my-mac clean --dry-run --no-color
 ```
+
+`PURGE_MY_MAC_ANY_OS=1` lets the script run on Linux for testing.
 
 MIT
