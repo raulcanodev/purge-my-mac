@@ -399,7 +399,7 @@ DOCKER_STATE="missing"
 add_junk() {
   local label="$1" kb
   shift
-  progress "Measuring $label…"
+  progress "Measuring ${label}…"
   kb=$(measure_kb "$SIZE_TIMEOUT" "$@") || kb=""
   [[ -n "$kb" && "$kb" -gt 0 ]] || return 0
   JUNK_LABELS+=("$label")
@@ -741,7 +741,7 @@ scan_deep() {
   measure_spotlight
   for dir in /Applications /Library /opt /private/var /usr/local /Users/Shared; do
     [[ -d "$dir" ]] || continue
-    progress "Measuring $dir…"
+    progress "Measuring ${dir}…"
     kb=$(measure_kb_sudo "$DEEP_TIMEOUT" "$dir") || kb=""
     SYSTEM_LABELS+=("$dir")
     SYSTEM_KB+=("$kb")
